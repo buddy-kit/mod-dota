@@ -1,0 +1,9 @@
+[workspace]
+members = ["rust/app", "rust/dota-review", "rust/dota-assets", "rust/vulkan-layer"]
+default-members = ["rust/app"]
+exclude = ["rust/stats-rs"]
+resolver = "2"
+
+[profile.release]
+opt-level = 2
+strip = true

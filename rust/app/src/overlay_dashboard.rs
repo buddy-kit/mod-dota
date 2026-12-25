@@ -1,0 +1,438 @@
+pub(crate) mod desktop_shop;
+mod group;
+mod layout;
+mod widget;
+pub(crate) use group::row_width;
+pub(crate) use group::{PlayerOptions, show_configured_players};
+#[cfg(test)]
+pub(crate) use widget::show as legacy_widget;
+pub(crate) use widget::{
+    collapse_header, connection, draft_button, farm_summary, recommendations, refresh,
+};
+
+use crate::{
+    chat_text::ChatText,
+    i18n::{Language, diagnostic, lang, tr},
+    icons::Icons,
+    model::{ClientCommand, PurchaseOption, UiSnapshot},
+    overlay_metrics::FarmPace,
+    overlay_tooltip::Hover as _,
+    phosphor::glyph,
+    readiness,
+};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Ui};
+use serde_json::Value;
+
+pub(crate) const MINT: Color32 = Color32::from_rgb(116, 229, 190);
+pub(crate) const GOLD: Color32 = Color32::from_rgb(246, 197, 111);
+const BLUE: Color32 = Color32::from_rgb(133, 194, 255);
+const MUTED: Color32 = Color32::from_rgb(173, 188, 203);
+
+#[cfg(test)]
+pub fn show(
+    ui: &mut Ui,
+    snapshot: Option<&UiSnapshot>,
+    icons: &mut Icons,
+    knowledge: &ChatText,
+    interactive: bool,
+) -> Option<ClientCommand> {
+    let s = snapshot?;
+    let raw = s.live.as_ref()?;
+    team_overview(ui, s, raw, icons, knowledge, None);
+    let grid = desktop_shop::Grid::new(ui);
+    desktop_shop::show(ui, &grid, s, raw, icons, knowledge, interactive)
+}
+
+pub(crate) fn team_overview(
+    ui: &mut Ui,
+    snapshot: &UiSnapshot,
+    raw: &Value,
+    icons: &mut Icons,
+    knowledge: &ChatText,
+    clock: Option<f64>,
+) {
+    farm(ui, &snapshot.farm);
+    group::show(ui, snapshot, raw, icons, knowledge, clock);
+}
+
+fn section(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).size(14.0).strong());
+}
+
+pub fn teammates(
+    ui: &mut Ui,
+    members: &[crate::team_state::TeamMember],
+    local: &Value,
+    clock: Option<f64>,
+    icons: &mut Icons,
+    knowledge: &ChatText,
+) {
+    if members.is_empty() {
+        return;
+    }
+    ui.separator();
+    section(ui, tr(ui, "Teammates"));
+    group::show_recorded_peers(ui, members, local, clock, icons, knowledge);
+}
+
+fn farm(ui: &mut Ui, pace: &FarmPace) {
+    section(ui, tr(ui, "Farm pace"));
+    let window = format!("{}:{:02}", pace.window_secs / 60, pace.window_secs % 60);
+    ui.columns(2, |columns| {
+        let left = &mut columns[0];
+        left.horizontal(|ui| {
+            let value = pace.gpm.map_or_else(|| "—".into(), |v| format!("{v:.0}"));
+            ui.label(RichText::new(value).size(21.0).color(MINT).strong());
+            ui.label(RichText::new(tr(ui, "GPM")).size(11.0).color(MUTED));
+        });
+        if let Some(change) = pace.gpm_change {
+            left.label(
+                RichText::new(format!("{change:+.0} {} {window}", tr(left, "over")))
+                    .size(11.0)
+                    .color(MUTED),
+            )
+            .hud_hover(tr(
+                left,
+                "Change in the GPM reported by Dota over this interval",
+            ));
+        }
+        let right = &mut columns[1];
+        right.horizontal(|ui| {
+            let value = pace
+                .cs_per_min
+                .map_or_else(|| "—".into(), |v| format!("{v:.1}"));
+            ui.label(RichText::new(value).size(21.0).strong());
+            ui.label(RichText::new(tr(ui, "LH/min")).size(11.0).color(MUTED));
+        });
+        let interval = if pace.cs_per_min.is_some() {
+            format!("{} {window}", tr(right, "Last"))
+        } else {
+            tr(right, "Collecting samples…").into()
+        };
+        right.label(RichText::new(interval).size(11.0).color(MUTED));
+    });
+}
+
+fn positive_seconds(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| n.is_finite() && *n > 0.)
+}
+
+/// Shade uses the reported effective duration first, then the known base duration by level.
+pub(crate) fn cooldown_duration(ability: &Value, knowledge: &ChatText, name: &str) -> Option<f64> {
+    positive_seconds(&ability["max_cooldown"]).or_else(|| {
+        knowledge.with_definition("abilities", name, |definition| {
+            let cd = &definition?["cd"];
+            let duration = match cd.as_array().map(Vec::as_slice) {
+                Some([single]) => single,
+                Some(levels) => levels.get(ability["level"].as_u64()?.checked_sub(1)? as usize)?,
+                None => cd,
+            };
+            positive_seconds(duration)
+        })
+    })
+}
+
+use dota_review::icons::{cooldown_sector, readiness_badge};
+pub(crate) fn spell_art(
+    ui: &Ui,
+    name: &str,
+    state: &readiness::State,
+    total: Option<f64>,
+    art: Rect,
+    icons: &mut Icons,
+) -> Color32 {
+    // Keep innate passives visibly subdued, separately from never-learned spells.
+    let texture = if matches!(state, readiness::State::Passive) {
+        icons
+            .ability(ui.ctx(), name, &readiness::State::Unlearned)
+            .map(|(gray, _)| (gray, Color32::from_gray(214)))
+    } else {
+        icons.ability(ui.ctx(), name, state)
+    };
+    image(ui, art, texture, "lightning");
+    readiness_badge(ui, art, state, total)
+}
+
+fn display_name(knowledge: &ChatText, kind: &str, name: &str, fallback: &str) -> String {
+    knowledge.with_definition(kind, name, |definition| {
+        definition
+            .and_then(|v| v["dname"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                fallback
+                    .split('_')
+                    .filter(|w| !w.is_empty())
+                    .map(|w| {
+                        let mut chars = w.chars();
+                        chars.next().unwrap().to_uppercase().collect::<String>() + chars.as_str()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+    })
+}
+
+fn fit_label(ui: &Ui, rect: Rect, text: &str, color: Color32) -> Rect {
+    if !rect.is_positive() {
+        return Rect::NOTHING;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        FontId::proportional(13.0),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let area = Align2::LEFT_CENTER.align_size_within_rect(galley.size(), rect);
+    // Truncate width; allow the font's ink to extend beyond its logical line box.
+    let mut clip = ui.clip_rect();
+    clip.min.x = clip.min.x.max(rect.left());
+    clip.max.x = clip.max.x.min(rect.right());
+    ui.painter()
+        .with_clip_rect(clip)
+        .galley(area.min, galley, color);
+    area.intersect(rect)
+}
+
+fn image(ui: &Ui, rect: Rect, texture: Option<(egui::TextureHandle, Color32)>, fallback: &str) {
+    let painter = ui.painter();
+    if let Some((texture, tint)) = texture {
+        crate::icons::paint_fitted(painter, rect, &texture, tint);
+    } else {
+        painter.rect_filled(rect, 3.0, Color32::from_white_alpha(16));
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph(fallback),
+            FontId::proportional(13.0_f32.min((rect.width() - 2.).max(1.))),
+            MUTED,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        i18n::Language,
+        model::{BuildIntent, BuildPurpose, OverlayPlan},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn narrow_overlay_shows_affordability_and_rerolls_current_match() {
+        let ctx = egui::Context::default();
+        crate::ui::install_font(&ctx);
+        ctx.style_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+            s.animation_time = 0.0;
+        });
+        let catalog = tempfile::tempdir().unwrap();
+        std::fs::write(catalog.path().join("items.json"), json!({
+            "blink":{"dname":"Blink Dagger","cost":2250},
+            "black_king_bar":{"dname":"Black King Bar","cost":4050,"components":["ogre_axe","mithril_hammer"]},
+            "ogre_axe":{"dname":"Ogre Axe","cost":1000},
+            "mithril_hammer":{"dname":"Mithril Hammer","cost":1600},
+            "recipe_black_king_bar":{"dname":"Black King Bar Recipe","cost":1450}
+        }).to_string()).unwrap();
+        let knowledge = ChatText::new(catalog.path().to_owned());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !knowledge.with_definition("items", "blink", |d| d.is_some()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Local test catalog did not load"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut icons = Icons::new(crate::config::Config {
+            port: 0,
+            ..Default::default()
+        });
+        let plan = OverlayPlan {
+            hero: "enigma".into(),
+            selected_intent: "pickoff".into(),
+            intents: [
+                ("pickoff", BuildPurpose::Pickoff),
+                ("save", BuildPurpose::SaveAllies),
+                ("initiate", BuildPurpose::Initiate),
+                ("farm", BuildPurpose::Farm),
+            ]
+            .into_iter()
+            .map(|(id, purpose)| BuildIntent {
+                id: id.into(),
+                label: "Farm Power".into(),
+                label_ru: "Фарм силы".into(),
+                purpose: Some(purpose),
+                ..Default::default()
+            })
+            .collect(),
+            combo: vec!["enigma_midnight_pulse".into(), "enigma_black_hole".into()],
+            purchases: ["blink", "black_king_bar", "refresher"]
+                .into_iter()
+                .map(|item| PurchaseOption {
+                    item: item.into(),
+                    cost: 2250,
+                    reason: "Get into position before the enemy can react.".into(),
+                    reason_ru: "Займите позицию для начала боя.".into(),
+                    reasons: Default::default(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut snapshot = UiSnapshot {
+            protocol_version: 5,
+            overlay_ai_enabled: true,
+            live_match_id: Some(71),
+            overlay_plan: Some(plan),
+            live: Some(json!({
+                "hero":{"name":"npc_dota_hero_enigma","mana":400,"alive":true},
+                "player":{"quickbuy":["item_blink"]},
+                "items":{"stash0":{"name":"item_ogre_axe"}},
+                "abilities":{
+                    "ability0":{"name":"enigma_midnight_pulse","level":1,"mana_cost":65,"can_cast":true},
+                    "ability1":{"name":"enigma_black_hole","level":1,"mana_cost":300,"can_cast":true}
+                }
+            })),
+            farm: FarmPace {
+                gpm: Some(400.0),
+                cs_per_min: Some(4.5),
+                window_secs: 180,
+                gpm_change: Some(14.0),
+            },
+            ..Default::default()
+        };
+        let mut time = 0.0;
+        let refresh = std::cell::Cell::new(egui::Pos2::ZERO);
+        let mut frame = |events, snapshot: &UiSnapshot, interactive| {
+            time += 0.25;
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 620.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let right = ui.max_rect().right();
+                        action = show(ui, Some(snapshot), &mut icons, &knowledge, interactive);
+                        let id = ui.id().with(("purchase_refresh", snapshot.live_match_id));
+                        refresh.set(ctx.read_response(id).unwrap().rect.center());
+                        assert!(ui.min_rect().right() <= right + 1.0);
+                    });
+                },
+            );
+            let text: Vec<_> = output
+                .shapes
+                .into_iter()
+                .filter_map(|s| {
+                    if let egui::epaint::Shape::Text(t) = s.shape {
+                        if BuildPurpose::ALL.iter().any(|p| {
+                            t.galley.job.text.starts_with(glyph(p.icon()))
+                                && (t.galley.job.text.ends_with(p.label(Language::Russian))
+                                    || t.galley.job.text.ends_with(p.label(Language::English)))
+                        }) {
+                            assert!(!t.galley.elided, "Clipped goal: {}", t.galley.job.text);
+                            assert!(t.pos.x + t.galley.size().x <= s.clip_rect.right() + 1.0);
+                        }
+                        Some((t.galley.job.text.clone(), t.pos + t.galley.size() * 0.5))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (action, text)
+        };
+        let (_, first) = frame(vec![], &snapshot, true);
+        for text in [
+            "Farm pace",
+            "Black King Bar",
+            glyph("check"),
+            "Blink Dagger",
+        ] {
+            assert!(first.iter().any(|(s, _)| s == text), "Missing {text}");
+        }
+        assert!(
+            !first
+                .iter()
+                .any(|(s, _)| s == "Next purchase" || s == "Quickbuy")
+        );
+        assert!(
+            !first
+                .iter()
+                .any(|(s, _)| s == "Midnight Pulse" || s == "Black Hole")
+        );
+        let pointer = refresh.get();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: pointer,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(
+            vec![egui::Event::PointerMoved(pointer), button(true)],
+            &snapshot,
+            true,
+        );
+        let (action, _) = frame(vec![button(false)], &snapshot, true);
+        assert!(matches!(
+            action,
+            Some(ClientCommand::RefreshOverlayPlan { match_id: 71 })
+        ));
+        frame(vec![button(true)], &snapshot, false);
+        assert!(frame(vec![button(false)], &snapshot, false).0.is_none());
+        snapshot.overlay_plan.as_mut().unwrap().generating = true;
+        let (_, generating) = frame(vec![], &snapshot, true);
+        assert!(generating.iter().any(|(s, _)| s == "Black King Bar"));
+        assert!(!generating.iter().any(|(s, _)| s.contains("Other picks")));
+        snapshot.overlay_ai_enabled = false;
+        snapshot.overlay_plan.as_mut().unwrap().generating = false;
+        crate::i18n::install(&ctx, Language::Russian);
+        let (_, russian) = frame(vec![], &snapshot, true);
+        assert!(!russian.iter().any(|(s, _)| s.contains("Другие варианты")));
+        for text in [
+            "Темп фарма",
+            glyph("check"),
+            "Black King Bar",
+            "Займите позицию для начала боя.",
+        ] {
+            assert!(russian.iter().any(|(s, _)| s == text), "Missing {text}");
+        }
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for purpose in BuildPurpose::SHOP_FOCUSES {
+            assert!(russian.iter().any(|(s, _)| s == glyph(purpose.icon())));
+        }
+        let save = russian
+            .iter()
+            .find(|(s, _)| s == glyph(BuildPurpose::SaveAllies.icon()))
+            .expect("support focus on the toolbar")
+            .1;
+        frame(vec![egui::Event::PointerMoved(save)], &snapshot, true);
+        let (_, hovered) = frame(vec![], &snapshot, true);
+        assert!(
+            hovered
+                .iter()
+                .any(|(s, _)| { s == BuildPurpose::SaveAllies.label(Language::Russian) })
+        );
+        frame(
+            vec![egui::Event::PointerMoved(save), click(save, true)],
+            &snapshot,
+            true,
+        );
+        assert!(matches!(frame(vec![click(save,false)],&snapshot,true).0,
+            Some(ClientCommand::SelectBuildIntent{match_id:71,intent_id}) if intent_id=="save_allies"));
+    }
+}

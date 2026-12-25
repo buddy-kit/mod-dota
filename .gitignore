@@ -1,0 +1,10 @@
+/target/
+**/target/
+**/__pycache__/
+*.pyc
+*.sqlite*
+*.log
+/reports-data/
+/dist/
+.env
+.env.*

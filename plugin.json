@@ -1,0 +1,17 @@
+{
+  "id": "dota2",
+  "name": "Dota 2",
+  "version": "0.1.2-rc2",
+  "api": 1,
+  "platform_api": 1,
+  "protocol": 1,
+  "description": "Dota 2 game recorder, replay analytics and optional overlay for Buddy.",
+  "author": "Hexor",
+  "homepage": "https://github.com/buddy-kit/mod-dota",
+  "entrypoints": {
+    "x86_64-pc-windows-msvc": "dk2b.exe",
+    "x86_64-unknown-linux-gnu": "dk2b",
+    "aarch64-apple-darwin": "dk2b",
+    "x86_64-apple-darwin": "dk2b"
+  }
+}
