@@ -67,3 +67,7 @@ For Dota-specific UI and overlay architecture see [UI contract](docs/plugin-ui.m
 The Report Server is maintained in Buddy; the same Dota review crate is linked
 by desktop and the browser. Run the copied local smoke entry points against an
 explicit isolated Buddy receiver; never use production data for test runs.
+
+### Linux release prerequisites
+
+The desktop tray uses GTK3. Ubuntu-built releases must not acquire a direct libxdo dependency: Arch Linux now provides libxdo.so.4, while the immutable v0.1.2-rc2 release requires libxdo.so.3. A new release from this source is required; do not substitute a fake SONAME symlink. The release build checks both ELF files using readelf.

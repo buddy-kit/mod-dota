@@ -9,7 +9,7 @@ permissions:
 jobs:
   release:
     name: Release
-    uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-1
+    uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-2
     with:
       buddy_ref: v0.1.0
       plugin_id: dota2
