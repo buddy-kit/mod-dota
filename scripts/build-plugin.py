@@ -61,6 +61,13 @@ def main():
         shutil.copy2(artifacts / "dk2b_vulkan_layer.dll", exe.parent)
     elif is_linux:
         shutil.copy2(artifacts / "libdk2b_vulkan_layer.so", exe.parent)
+        # Arch ships a newer libxdo SONAME than Ubuntu builders. Neither
+        # game interaction nor our tray menu uses libxdo, so reject a
+        # reintroduced native dependency before publishing the immutable ZIP.
+        for binary in (exe, exe.parent / "libdk2b_vulkan_layer.so"):
+            dynamic = subprocess.check_output(["readelf", "-d", str(binary)], text=True)
+            if "[libxdo.so" in dynamic:
+                raise RuntimeError(f"Unexpected libxdo dependency in {binary.name}")
     # The font assets are embedded in the executable; retain license notices.
     licenses = stage / "licenses"
     licenses.mkdir(exist_ok=True)
