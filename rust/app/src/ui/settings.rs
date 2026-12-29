@@ -111,6 +111,7 @@ impl BuddyApp {
         ui.spacing_mut().interact_size.y = 22.;
         ui.spacing_mut().button_padding = vec2(5., 2.);
         let two_columns = ui.available_width() >= 600.;
+        let standalone = crate::plugin::standalone_social(ui.ctx());
         egui::ScrollArea::vertical()
             .id_salt("settings_scroll")
             .scroll_source(egui::scroll_area::ScrollSource {
@@ -123,12 +124,16 @@ impl BuddyApp {
                     self.assistant_settings(ui);
                     self.interface_settings(ui);
                     self.match_settings(ui);
-                    self.party_settings_card(ui);
+                    if standalone {
+                        self.party_settings_card(ui);
+                    }
                 } else {
                     ui.columns_const(|[left, right]| {
                         self.assistant_settings(left);
-                        left.add_space(3.);
-                        self.party_settings_card(left);
+                        if standalone {
+                            left.add_space(3.);
+                            self.party_settings_card(left);
+                        }
                         self.interface_settings(right);
                         right.add_space(3.);
                         self.match_settings(right);
@@ -137,7 +142,7 @@ impl BuddyApp {
             });
     }
 
-    pub fn party_settings_card(&mut self, ui: &mut Ui) {
+    fn party_settings_card(&mut self, ui: &mut Ui) {
         let l = lang(ui);
         card(ui, |ui| {
             heading(ui, "users", l.text("Network profile"), None);
@@ -145,7 +150,7 @@ impl BuddyApp {
         });
     }
 
-    pub fn party_settings_body(&mut self, ui: &mut Ui) {
+    fn party_settings_body(&mut self, ui: &mut Ui) {
         let l = lang(ui);
         if let Some(snapshot) = &self.snapshot {
             if let Some(command) = self.party_ui.settings(

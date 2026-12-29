@@ -93,6 +93,24 @@ impl Toasts {
             return;
         }
         let language = i18n::current(ctx);
+        // Hosted Buddy owns notification placement and OS routing. Preserve
+        // localized existing messages and keep standalone rendering as fallback.
+        use buddy_plugin_api::notifications::{self, Kind as HostKind, Notice};
+        if notifications::available(ctx) {
+            for toast in self.active.drain(..) {
+                let kind = match toast.kind {
+                    Kind::Success => HostKind::Success,
+                    Kind::Warning => HostKind::Warning,
+                    Kind::Error => HostKind::Error,
+                };
+                let text = match toast.message {
+                    Message::Diagnostic(msg) => diagnostic(language, &msg),
+                    Message::Localized(en) => language.text(en).to_owned(),
+                };
+                notifications::send(ctx, Notice::new(kind, text));
+            }
+            return;
+        }
         let width = (ctx.content_rect().width() - 32.).clamp(80., 326.);
         let mut dismiss = None;
         egui::Area::new(egui::Id::new(("desktop_notifications", ctx.viewport_id())))

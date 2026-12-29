@@ -52,6 +52,8 @@ def main():
         cwd=ROOT, env=env,
     ))
     artifacts = Path(cargo["target_directory"]) / target / "release"
+    shutil.copy2(ROOT / "buddy-share.json", stage / "buddy-share.json")
+    shutil.copy2(ROOT / "buddy-notifications.json", stage / "buddy-notifications.json")
     exe = stage / entrypoint
     exe.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(artifacts / ("dk2b.exe" if is_windows else "dk2b"), exe)

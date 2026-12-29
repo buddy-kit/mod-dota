@@ -96,6 +96,8 @@ pub(super) fn archived_app() -> (BuddyApp, Receiver<ClientCommand>, tempfile::Te
         config: AiConfig::default(),
         tab: Tab::History,
         party_ui: Default::default(),
+        host_social: Default::default(),
+        shared_export: Default::default(),
         pending_language: None,
         overlay: false,
         overlay_viewport: None,
@@ -222,11 +224,7 @@ fn frame_at(
         |ctx| {
             egui::TopBottomPanel::top("header").show(ctx, |ui| app.top_bar(ui));
             app.status_bar(ctx);
-            if let Some(snapshot) = app.snapshot.clone()
-                && let Some(command) = app.party_ui.footer(ctx, &snapshot.party, &mut app.icons)
-            {
-                app.send(ClientCommand::Party(command));
-            }
+            app.standalone_social_footer(ctx, false);
             egui::CentralPanel::default().show(ctx, |ui| match app.tab {
                 Tab::OverlayEditor => app.overlay_editor_page(ui),
                 Tab::History => app.history(ui),
@@ -1626,6 +1624,23 @@ fn settings_reflow_without_clipping_and_keep_cli_drafts_separate() {
             assert_eq!(app.config.provider, provider);
             visible(&labels, text, size);
         }
+    }
+}
+
+#[test]
+fn embedded_dota_uses_host_social_ui_and_keeps_game_settings() {
+    for size in [egui::vec2(640.,480.), egui::vec2(720.,412.), egui::vec2(1400.,950.)] {
+        let (mut app, commands, _dir) = archived_app();
+        app.tab = Tab::Settings;
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy-embedded-process"), true));
+        frame(&ctx, &mut app, size, vec![]);
+        let rendered = frame(&ctx, &mut app, size, vec![]);
+        assert!(!rendered.iter().any(|l| l.text == "Network profile"
+            || l.text == format!("{}  Contacts", crate::phosphor::glyph("users"))
+            || l.text == format!("{}  Live matches", crate::phosphor::glyph("game-controller"))));
+        assert!(rendered.iter().any(|l| l.text == "Interface"));
+        assert!(commands.try_recv().is_err(), "Rendering may not issue a social command");
     }
 }
 

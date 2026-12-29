@@ -2,6 +2,7 @@
 mod desktop;
 mod dev;
 mod hotkeys;
+mod host_social;
 mod party;
 mod recommendation_log;
 mod review_activity;
@@ -244,6 +245,8 @@ pub struct BuddyApp {
     config: AiConfig,
     tab: Tab,
     party_ui: party::PartyUi,
+    host_social: host_social::HostSocial,
+    shared_export: crate::shared_match::ExportState,
     pending_language: Option<Language>,
     overlay: bool,
     game_focus: crate::game_focus::GameFocus,
@@ -346,7 +349,7 @@ impl BuddyApp {
     ) -> Self {
         rx.attach(ctx);
         let mut toasts = toasts::Toasts::default();
-        let embedded = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-process"))).unwrap_or(false);
+        let embedded = crate::plugin::embedded(ctx);
         let test_preview = offline || embedded || std::env::var("DOKA_UI_PREVIEW").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
         let hotkeys = (!test_preview && crate::plugin::controls(ctx).is_none())
             .then(|| hotkeys::Global::new(ctx, &mut toasts));
@@ -439,6 +442,8 @@ impl BuddyApp {
             config: ai.clone(),
             tab: Tab::Live,
             party_ui: Default::default(),
+            host_social: Default::default(),
+            shared_export: Default::default(),
             pending_language: None,
             overlay: !embedded && (visual_proof || prefs.enabled),
             game_focus: Default::default(),
@@ -1028,6 +1033,17 @@ impl BuddyApp {
                 .snapshot
                 .as_ref()
                 .is_some_and(|s| s.protocol_version >= crate::model::PROTOCOL_VERSION);
+        if crate::plugin::embedded(ui.ctx()) && buddy_plugin_api::share::available() {
+            let archived = self.snapshot.as_ref().is_some_and(|s| s.live_match_id != Some(detail.summary.id));
+            let db = self.prefs_path.parent().map(|p|p.join("matches.sqlite3"));
+            let ready = archived && supported && !self.shared_export.pending() && db.as_ref().is_some_and(|p|p.is_file());
+            let label = if self.shared_export.pending() {"Preparing…"} else {"Share"};
+            if ui.add_enabled(ready, egui::Button::new(label)).on_hover_text("Share this recorded Dota match with a Buddy friend (no AI or chat history)").clicked()
+                && let Some(db) = db
+            {
+                self.shared_export.begin(ui.ctx(),db,detail.summary.id,ReviewCursor {packet_id: detail.packet_id,requested_clock: detail.requested_clock});
+            }
+        }
         self.report_button(ui, detail, supported);
         if !detail.teammates.is_empty() {
             let team = desktop::icon_action(ui, "users", l.text("Teammates"), true);
@@ -1619,14 +1635,17 @@ impl BuddyApp {
         true
     }
 
-    pub fn agents(&mut self, ctx: &egui::Context, devices: &mut dyn FnMut(&mut egui::Ui, bool)) {
-        let party = self.snapshot.as_ref().map(|s| &s.party);
-        if let Some(command) = self.party_ui.agent_bar(
-            ctx,
-            party.unwrap_or(&Default::default()),
-            &mut self.icons,
-            Some(devices),
-        ) {
+    // The process renderer never receives a Rust callback from the platform;
+    // its context marker, rather than switcher presence, identifies hosting.
+    // Keep legacy standalone Dota usable without a Buddy installation, but
+    // never draw friend-management controls inside the hosted plugin.
+    fn standalone_social_footer(&mut self, ctx: &egui::Context, hosted: bool) {
+        if !hosted
+            && crate::plugin::standalone_social(ctx)
+            && !self.visual_proof
+            && let Some(snapshot) = self.snapshot.clone()
+            && let Some(command) = self.party_ui.footer(ctx, &snapshot.party, &mut self.icons)
+        {
             self.send(ClientCommand::Party(command));
         }
     }
@@ -1658,6 +1677,17 @@ impl BuddyApp {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
         self.receive(ctx);
+        if let Some(result) = self.shared_export.poll() {
+            match result {
+                Ok(()) => self.toasts.success("Match ready to share in Buddy"),
+                Err(e) => self.toasts.error(format!("Could not prepare match: {e}")),
+            }
+        }
+        if ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-social-live"))) == Some(true)
+            && let Some(snapshot) = self.snapshot.as_ref()
+        {
+            self.host_social.poll(ctx, &snapshot.party.endpoint_id);
+        }
         let tasks = self.prefs.layouts.ai_tasks();
         if self.last_overlay_tasks.as_ref() != Some(&tasks) {
             self.send(ClientCommand::SetOverlayTasks(tasks.clone()));
@@ -1684,7 +1714,7 @@ impl BuddyApp {
 impl BuddyApp {
     pub fn draw(&mut self, ctx: &egui::Context, switcher: Option<&mut dyn FnMut(&mut egui::Ui)>) {
         self.poll_services(ctx);
-        let embedded = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-process"))).unwrap_or(false);
+        let embedded = crate::plugin::embedded(ctx);
         let hosted = switcher.is_some();
         egui::TopBottomPanel::top("header")
             .frame(if hosted {
@@ -1709,13 +1739,7 @@ impl BuddyApp {
         if !self.visual_proof {
             self.status_bar(ctx);
         }
-        if !hosted
-            && !self.visual_proof
-            && let Some(snapshot) = self.snapshot.clone()
-            && let Some(command) = self.party_ui.footer(ctx, &snapshot.party, &mut self.icons)
-        {
-            self.send(ClientCommand::Party(command));
-        }
+        self.standalone_social_footer(ctx, hosted);
         let panel = egui::CentralPanel::default();
         let panel = if hosted {
             panel.frame(desktop::content_frame(ctx))

@@ -469,10 +469,11 @@ dependencies = [
 
 [[package]]
 name = "buddy-net"
-version = "0.1.0"
+version = "0.2.0-rc1"
 dependencies = [
  "anyhow",
  "blake3",
+ "directories",
  "gethostname",
  "getrandom 0.4.3",
  "iroh",
@@ -487,11 +488,12 @@ dependencies = [
 
 [[package]]
 name = "buddy-plugin-api"
-version = "0.1.0"
+version = "0.2.0-rc1"
 dependencies = [
  "dk2b-overlay-wire",
  "egui",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1165,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "dk2b"
-version = "0.1.2"
+version = "0.2.0-rc1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1193,6 +1195,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "png 0.18.1",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
@@ -1268,10 +1271,12 @@ dependencies = [
 
 [[package]]
 name = "dk2b-report-wire"
-version = "0.1.0-rc1"
+version = "0.2.0-rc1"
 dependencies = [
  "anyhow",
  "blake3",
+ "buddy-net",
+ "directories",
  "dk2b-report-types",
  "flate2",
  "iroh",

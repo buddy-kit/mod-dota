@@ -49,6 +49,7 @@ mod replay;
 mod replay_chat_capture;
 mod replay_vision_actions;
 mod report_export;
+mod shared_match;
 #[path = "../../stats-rs/src/port.rs"]
 mod stats_port;
 mod store;
@@ -108,6 +109,10 @@ fn run() -> Result<()> {
     if args.iter().any(|s| s == "--buddy-plugin-ui") {
         return embedded_plugin_ui(&args);
     }
+    if args.iter().any(|s| s == "--buddy-open-share") {
+        let viewer=shared_viewer(&args)?;
+        return shared_match::launch_native(viewer);
+    }
     if args.iter().any(|s| s == "--help" || s == "-h") {
         println!("{}", cli_language().text("cli.help").replace("\\n", "\n"));
         return Ok(());
@@ -161,6 +166,17 @@ fn run() -> Result<()> {
     result
 }
 
+fn shared_viewer(args: &[String]) -> Result<shared_match::Viewer> {
+    let i=args.iter().position(|s|s=="--buddy-open-share").ok_or_else(||anyhow::anyhow!("Missing shared match invocation"))?;
+    let path=args.get(i+1).ok_or_else(||anyhow::anyhow!("Missing shared match file"))?;
+    let mut viewer=shared_match::Viewer::open(std::path::Path::new(path))?;
+    if let Some(i)=args.iter().position(|s|s=="--buddy-share-at") {
+        let millis=args.get(i+1).ok_or_else(||anyhow::anyhow!("Missing share timestamp"))?.parse::<u32>()?;
+        viewer.seek_millis(millis);
+    }
+    Ok(viewer)
+}
+
 /// Experimental process-isolated egui UI. The Buddy platform owns the
 /// desktop surface; native overlays and secondary viewports are deliberately
 /// not opened in this rendering mode. The standalone executable is unchanged.
@@ -169,8 +185,17 @@ fn embedded_plugin_ui(args: &[String]) -> Result<()> {
     ctx.set_fonts(plugin::font_definitions());
     plugin::Desktop::apply_theme(&ctx);
     ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("buddy-embedded-process"), true));
+    // The host passes a validated local file it downloaded after an explicit
+    // View action. This reviewer never starts the Dota recorder.
+    if args.iter().any(|arg| arg == "--buddy-open-share") {
+        let mut viewer = shared_viewer(args)?;
+        buddy_plugin_api::serve(&ctx, |ctx| viewer.draw(ctx))?;
+        return Ok(());
+    }
+    let offline = args.iter().any(|s| s == "--offline");
+    ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("buddy-social-live"), !offline));
     let temporary;
-    let mut desktop = if args.iter().any(|s| s == "--offline") {
+    let mut desktop = if offline {
         let directory = if let Some(i) = args.iter().position(|s| s == "--data-dir") {
             std::path::PathBuf::from(args.get(i+1).ok_or_else(||anyhow::anyhow!("Missing --data-dir value"))?)
         } else {
@@ -196,6 +221,17 @@ pub mod plugin {
     pub use dk2b_ai_provider as ai;
     pub use dk2b_report_wire as reports;
     use eframe::egui;
+
+    pub(crate) fn embedded(ctx: &egui::Context) -> bool {
+        ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-process")))
+            .unwrap_or(false)
+    }
+
+    /// Both legacy in-process hosting and the native embedded process delegate
+    /// global social UI to Buddy. Standalone Dota retains its private legacy UI.
+    pub(crate) fn standalone_social(ctx: &egui::Context) -> bool {
+        !embedded(ctx) && controls(ctx).is_none()
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum InviteAction {

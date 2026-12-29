@@ -44,16 +44,20 @@ impl BuddyApp {
                     endpoint_id,
                     nickname,
                 }) => Some(
-                    self.snapshot
-                        .as_ref()
-                        .and_then(|s| {
-                            s.party
-                                .contacts
-                                .iter()
-                                .find(|c| c.endpoint_id == *endpoint_id)
+                    self.host_social
+                        .name(endpoint_id)
+                        .or_else(|| {
+                            self.snapshot
+                                .as_ref()
+                                .and_then(|s| {
+                                    s.party
+                                        .contacts
+                                        .iter()
+                                        .find(|c| c.endpoint_id == *endpoint_id)
+                                })
+                                .map(|c| c.nickname.as_str())
+                                .filter(|n| !n.is_empty())
                         })
-                        .map(|c| c.nickname.as_str())
-                        .filter(|n| !n.is_empty())
                         .unwrap_or(nickname)
                         .to_owned(),
                 ),
