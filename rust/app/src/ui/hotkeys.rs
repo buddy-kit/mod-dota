@@ -18,19 +18,9 @@ pub(super) enum Shortcut {
 impl Shortcut {
     const ALL: [Self; 2] = [Self::Overlay, Self::Mouse];
 
+    #[cfg(test)]
     fn binding(self) -> HotKey {
-        let key = match self {
-            Self::Overlay => Code::KeyD,
-            Self::Mouse => Code::KeyI,
-        };
-        let binding = HotKey::new(Some(Modifiers::ALT), key);
-        // RegisterHotKey reserves 0x0000..=0xBFFF for application IDs.
-        #[cfg(windows)]
-        let binding = HotKey {
-            id: self as u32 + 1,
-            ..binding
-        };
-        binding
+        Bindings::default().registered()[self as usize]
     }
 
     pub(super) fn apply(self, overlay: &mut bool, interactive: &mut bool) {
@@ -41,6 +31,82 @@ impl Shortcut {
                 *interactive = !*interactive;
             }
         }
+    }
+}
+
+/// Persisted in the Dota profile's ui.json. One source of truth for native
+/// registration, focused fallback, and the Vulkan bridge's captured events.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Bindings {
+    pub overlay: String,
+    pub mouse: String,
+}
+impl Default for Bindings {
+    fn default() -> Self {
+        Self { overlay: "Alt+D".into(), mouse: "Alt+I".into() }
+    }
+}
+
+fn key_name(code: Code) -> String {
+    let name = code.to_string();
+    name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).unwrap_or(&name).to_owned()
+}
+
+fn display_binding(binding: HotKey) -> String {
+    let mut name = String::new();
+    for (flag, label) in [(Modifiers::CONTROL, "Ctrl+"), (Modifiers::ALT, "Alt+"), (Modifiers::SHIFT, "Shift+")] {
+        if binding.mods.contains(flag) { name.push_str(label); }
+    }
+    name.push_str(&key_name(binding.key));
+    name
+}
+
+fn parse_binding(text: &str) -> Result<HotKey, String> {
+    let binding: HotKey = text.trim().parse().map_err(|e: global_hotkey::hotkey::HotKeyParseError| e.to_string())?;
+    let key = key_name(binding.key);
+    let function = key.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n));
+    let supported = function || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric());
+    let allowed_mods = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT;
+    if !supported || !(binding.mods - allowed_mods).is_empty() {
+        return Err("Use A–Z, 0–9 or F1–F24 with Ctrl, Alt or Shift.".into());
+    }
+    if binding.mods.is_empty() && !function {
+        return Err("Use at least one modifier for letters and digits so game keys are not intercepted.".into());
+    }
+    Ok(binding)
+}
+
+impl Bindings {
+    fn parsed(&self) -> Result<[HotKey; 2], String> {
+        let overlay = parse_binding(&self.overlay)?;
+        let mouse = parse_binding(&self.mouse)?;
+        if overlay.mods == mouse.mods && overlay.key == mouse.key {
+            return Err("Overlay and mouse shortcuts must be different.".into());
+        }
+        Ok([overlay, mouse])
+    }
+    pub fn normalized(&self) -> Result<Self, String> {
+        let [overlay, mouse] = self.parsed()?;
+        Ok(Self { overlay: display_binding(overlay), mouse: display_binding(mouse) })
+    }
+    fn registered(&self) -> [HotKey; 2] {
+        let parsed = self.parsed().unwrap_or_else(|_| Self::default().parsed().expect("valid defaults"));
+        // Win32 RegisterHotKey reserves 0x0000..=0xBFFF for application IDs.
+        #[cfg(windows)]
+        let parsed = std::array::from_fn(|i| HotKey { id: i as u32 + 1, ..parsed[i] });
+        parsed
+    }
+    pub fn names(&self) -> [&str; 2] { [&self.overlay, &self.mouse] }
+    pub fn shortcut(&self, key: egui::Key, modifiers: egui::Modifiers) -> Option<Shortcut> {
+        self.registered().into_iter().zip(Shortcut::ALL).find_map(|(binding, shortcut)| {
+            let matches = binding.mods.contains(Modifiers::CONTROL) == modifiers.ctrl
+                && binding.mods.contains(Modifiers::ALT) == modifiers.alt
+                && binding.mods.contains(Modifiers::SHIFT) == modifiers.shift
+                && !modifiers.mac_cmd
+                && egui::Key::from_name(&key_name(binding.key)) == Some(key);
+            matches.then_some(shortcut)
+        })
     }
 }
 
@@ -64,8 +130,8 @@ fn wake(ctx: &egui::Context) {
 }
 
 impl Global {
-    pub(super) fn new(ctx: &egui::Context, toasts: &mut Toasts) -> Self {
-        Self::with_bindings(ctx, toasts, Shortcut::ALL.map(Shortcut::binding))
+    pub(super) fn new(ctx: &egui::Context, toasts: &mut Toasts, bindings: &Bindings) -> Self {
+        Self::with_bindings(ctx, toasts, bindings.registered())
     }
 
     fn with_bindings(ctx: &egui::Context, toasts: &mut Toasts, bindings: [HotKey; 2]) -> Self {
@@ -133,10 +199,7 @@ impl Global {
                     Ok(()) => *registered = true,
                     Err(error) => {
                         if let Some(toasts) = warnings.as_deref_mut() {
-                            let name = match key {
-                                Shortcut::Overlay => "Alt+D",
-                                Shortcut::Mouse => "Alt+I",
-                            };
+                            let name = display_binding(self.bindings[key as usize]);
                             toasts.warning(format!("{name} unavailable: {error}"));
                         }
                     }
@@ -163,6 +226,7 @@ impl Global {
 pub(super) fn focused(
     ctx: &egui::Context,
     global: Option<&Global>,
+    bindings: &Bindings,
     overlay: &mut bool,
     interactive: &mut bool,
 ) {
@@ -185,14 +249,7 @@ pub(super) fn focused(
             else {
                 return true;
             };
-            if *modifiers != egui::Modifiers::ALT {
-                return true;
-            }
-            let shortcut = match physical_key.unwrap_or(*key) {
-                egui::Key::D => Shortcut::Overlay,
-                egui::Key::I => Shortcut::Mouse,
-                _ => return true,
-            };
+            let Some(shortcut) = bindings.shortcut(physical_key.unwrap_or(*key), *modifiers) else { return true; };
             if global.is_some_and(|g| g.registered[shortcut as usize]) {
                 return true;
             }
@@ -207,6 +264,40 @@ pub(super) fn focused(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_bindings_parse_normalize_match_and_reject_conflicts() {
+        let default: Bindings = serde_json::from_str("{}").unwrap();
+        assert_eq!(default, Bindings::default());
+        let custom: Bindings = serde_json::from_str(r#"{"overlay":"shift+ctrl+F8","mouse":"alt+K"}"#).unwrap();
+        assert_eq!(custom.normalized().unwrap(), Bindings { overlay: "Ctrl+Shift+F8".into(), mouse: "Alt+K".into() });
+        assert_eq!(custom.shortcut(egui::Key::F8, egui::Modifiers::CTRL | egui::Modifiers::SHIFT), Some(Shortcut::Overlay));
+        assert_eq!(custom.shortcut(egui::Key::K, egui::Modifiers::ALT), Some(Shortcut::Mouse));
+        assert_eq!(custom.shortcut(egui::Key::K, egui::Modifiers::ALT | egui::Modifiers::SHIFT), None);
+        assert_eq!(custom.shortcut(egui::Key::D, egui::Modifiers::ALT), None);
+        let duplicate = Bindings { overlay: "ctrl+Alt+K".into(), mouse: "ALT+CONTROL+keyK".into() };
+        assert!(duplicate.normalized().is_err());
+        assert_eq!(duplicate.registered(), default.registered());
+        for invalid in ["D", "Alt+Escape", "Ctrl+", "Super+F8", "Alt+F25"] {
+            assert!(Bindings { overlay: invalid.into(), ..Default::default() }.normalized().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn focused_custom_shortcut_is_consumed_only_when_unregistered() {
+        let ctx = egui::Context::default();
+        let bindings = Bindings { overlay: "Ctrl+F8".into(), mouse: "Alt+K".into() };
+        let mut overlay = false;
+        let mut mouse = false;
+        let event = egui::Event::Key { key: egui::Key::A, physical_key: Some(egui::Key::K), pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
+        let mut input = egui::RawInput { focused: true, events: vec![event], ..Default::default() };
+        input.modifiers = egui::Modifiers::ALT;
+        let _ = ctx.run(input, |ctx| {
+            focused(ctx, None, &bindings, &mut overlay, &mut mouse);
+            assert!(ctx.input(|i| i.events.is_empty()));
+        });
+        assert!(overlay && mouse);
+    }
 
     #[test]
     fn focused_preview_and_native_shortcuts_only_toggle_once() {
@@ -248,7 +339,7 @@ mod tests {
                     if let Some(global) = global.as_deref_mut() {
                         global.dispatch(&mut overlay, &mut mouse);
                     }
-                    focused(ctx, global.as_deref(), &mut overlay, &mut mouse);
+                    focused(ctx, global.as_deref(), &Bindings::default(), &mut overlay, &mut mouse);
                 },
             );
             (overlay, mouse)

@@ -19,6 +19,7 @@ pub(super) struct State {
     pending_dev_mode: Option<bool>,
     limit_draft: Option<u32>,
     limit_sent: Option<u32>,
+    hotkey_draft: Option<super::hotkeys::Bindings>,
 }
 
 impl State {
@@ -228,10 +229,11 @@ impl BuddyApp {
 
     fn dota_game_settings(&mut self, ui: &mut Ui, hosted: bool) {
         let controls = crate::plugin::controls(ui.ctx());
+        let local = self.prefs.hotkeys.clone();
         let keys = controls
             .as_ref()
             .map(|(n, _)| [n[0].as_str(), n[1].as_str()])
-            .unwrap_or(["Alt+D", "Alt+I"]);
+            .unwrap_or(local.names());
         let l = lang(ui);
         ui.add_space(3.);
         card(ui, |ui| {
@@ -324,19 +326,55 @@ impl BuddyApp {
             }
             if !hosted {
                 self.draw_overlay_controls(ui, keys);
+                if controls.is_none() {
+                    self.shortcut_settings(ui);
+                }
             }
         });
     }
 
     pub fn overlay_controls_hosted(&mut self, ui: &mut Ui) {
         let controls = crate::plugin::controls(ui.ctx());
+        let local = self.prefs.hotkeys.clone();
         let keys = controls
             .as_ref()
             .map(|(n, _)| [n[0].as_str(), n[1].as_str()])
-            .unwrap_or(["Alt+D", "Alt+I"]);
+            .unwrap_or(local.names());
         let language = lang(ui);
         ui.checkbox(&mut self.overlay, language.text("Show overlay"));
         self.draw_overlay_controls(ui, keys);
+    }
+
+    fn shortcut_settings(&mut self, ui: &mut Ui) {
+        let l = lang(ui);
+        ui.separator();
+        ui.label(l.text("Overlay shortcuts"));
+        let draft = self.settings_ui.hotkey_draft.get_or_insert_with(|| self.prefs.hotkeys.clone());
+        egui::Grid::new("dota-overlay-hotkeys").show(ui, |ui| {
+            ui.label(l.text("Show overlay"));
+            ui.add(TextEdit::singleline(&mut draft.overlay).desired_width(140.));
+            ui.end_row();
+            ui.label(l.text("Use mouse in overlay"));
+            ui.add(TextEdit::singleline(&mut draft.mouse).desired_width(140.));
+            ui.end_row();
+        });
+        ui.small("Ctrl+Alt+K, Alt+D, Shift+F8 · A–Z, 0–9, F1–F24");
+        let proposal = draft.normalized();
+        if let Err(message) = &proposal { ui.colored_label(egui::Color32::from_rgb(239, 190, 105), message); }
+        let mut apply = false;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            apply = ui.add_enabled(proposal.as_ref().is_ok_and(|v| v != &self.prefs.hotkeys), Button::new(l.text("Apply shortcuts"))).clicked();
+            reset = ui.button(l.text("Reset shortcuts")).clicked();
+        });
+        if reset {
+            self.settings_ui.hotkey_draft = Some(Default::default());
+        }
+        if apply && let Ok(bindings) = proposal {
+            self.settings_ui.hotkey_draft = Some(bindings.clone());
+            self.update_hotkeys(ui.ctx(), bindings);
+            self.toasts.success("Overlay shortcuts saved");
+        }
     }
 
     fn draw_overlay_controls(&mut self, ui: &mut Ui, keys: [&str; 2]) {

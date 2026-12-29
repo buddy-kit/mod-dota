@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 #[serde(default)]
 struct OverlayPrefs {
     mode: crate::vulkan_overlay::Mode,
+    hotkeys: hotkeys::Bindings,
     vulkan_position: [f32; 2],
     enabled: bool,
     shop_expanded: bool,
@@ -62,6 +63,7 @@ impl Default for OverlayPrefs {
     fn default() -> Self {
         Self {
             mode: Default::default(),
+            hotkeys: Default::default(),
             vulkan_position: [30., 70.],
             enabled: false,
             shop_expanded: false,
@@ -352,9 +354,6 @@ impl BuddyApp {
         let embedded_live = embedded && !offline && !preview && cfg!(target_os = "linux")
             && ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-live"))).unwrap_or(false);
         let test_preview = offline || preview || (embedded && !embedded_live);
-        // Embedded Linux only registers global shortcuts after choosing Vulkan.
-        let hotkeys = (!test_preview && !embedded && crate::plugin::controls(ctx).is_none())
-            .then(|| hotkeys::Global::new(ctx, &mut toasts));
         let language = settings::general::hosted_language(ctx).unwrap_or(config.language);
         i18n::install(ctx, language);
         let tray = if offline || embedded {
@@ -376,6 +375,16 @@ impl BuddyApp {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let saved_prefs = prefs.clone();
+        match prefs.hotkeys.normalized() {
+            Ok(bindings) => prefs.hotkeys = bindings,
+            Err(error) => {
+                prefs.hotkeys = Default::default();
+                toasts.warning(format!("Invalid saved overlay shortcuts; defaults restored: {error}"));
+            }
+        }
+        // Embedded Linux registers global shortcuts only when Dota is focused.
+        let hotkeys = (!test_preview && !embedded && crate::plugin::controls(ctx).is_none())
+            .then(|| hotkeys::Global::new(ctx, &mut toasts, &prefs.hotkeys));
         prefs.layouts.upgrade_legacy();
         if let Err(error) = prefs.layouts.validate() {
             toasts.error(format!("Overlay layout: {error}"));
@@ -615,6 +624,15 @@ impl BuddyApp {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
     }
 
+    fn update_hotkeys(&mut self, ctx: &egui::Context, bindings: hotkeys::Bindings) {
+        let active = self.hotkeys.take().is_some();
+        self.prefs.hotkeys = bindings;
+        if active {
+            self.hotkeys = Some(hotkeys::Global::new(ctx, &mut self.toasts, &self.prefs.hotkeys));
+        }
+        self.persist_prefs(false);
+    }
+
     fn toggle_overlay_input(&mut self) {
         hotkeys::Shortcut::Mouse.apply(&mut self.overlay, &mut self.interactive);
     }
@@ -623,9 +641,10 @@ impl BuddyApp {
         let hosted = crate::plugin::controls(ctx).is_some();
         if self.embedded_live {
             // A retained Dota child must not reserve another game's shortcuts.
-            let needs_keys = self.vulkan_selected() && self.game_focus.show_overlay(ctx, true);
+            let selected = self.vulkan_selected();
+            let needs_keys = self.game_focus.show_overlay(ctx, selected);
             if needs_keys && self.hotkeys.is_none() {
-                self.hotkeys = Some(hotkeys::Global::new(ctx, &mut self.toasts));
+                self.hotkeys = Some(hotkeys::Global::new(ctx, &mut self.toasts, &self.prefs.hotkeys));
             } else if !needs_keys {
                 self.hotkeys = None;
             }
@@ -639,6 +658,7 @@ impl BuddyApp {
                 hotkeys::focused(
                     ctx,
                     self.hotkeys.as_ref(),
+                    &self.prefs.hotkeys,
                     &mut self.overlay,
                     &mut self.interactive,
                 );
@@ -1856,6 +1876,7 @@ impl BuddyApp {
                 hotkeys::focused(
                     ctx,
                     self.hotkeys.as_ref(),
+                    &self.prefs.hotkeys,
                     &mut self.overlay,
                     &mut self.interactive,
                 );
