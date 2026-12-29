@@ -44,6 +44,20 @@ impl Mode {
         cfg!(any(windows, target_os = "linux"))
     }
 }
+fn exclusive_owner(path: &std::path::Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path)?;
+    fs2::FileExt::try_lock_exclusive(&file).context("Another Dota Buddy session owns the overlay; close it first")?;
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_owner() -> Result<std::fs::File> {
+    let endpoint = wire::endpoint_path().context("Cannot find Vulkan bridge directory")?;
+    let dir = endpoint.parent().context("Cannot find Vulkan bridge directory")?;
+    std::fs::create_dir_all(dir)?;
+    exclusive_owner(&dir.join("desktop.owner.lock"))
+}
+
 pub fn is_context(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(egui::Id::new("vulkan_backend")))
         .unwrap_or(false)
@@ -85,6 +99,8 @@ impl Bridge {
     }
     pub fn start_at(ctx: egui::Context, path: std::path::PathBuf) -> Result<Self> {
         std::fs::create_dir_all(path.parent().unwrap())?;
+        // Keep the lock in the worker until the endpoint is cleaned up.
+        let owner = exclusive_owner(&path.with_extension("owner.lock"))?;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let endpoint = wire::Endpoint {
@@ -111,6 +127,7 @@ impl Bridge {
         let stop = Arc::new(AtomicBool::new(false));
         let (input_worker, frame_worker, stopped) = (incoming.clone(), frame.clone(), stop.clone());
         std::thread::spawn(move || {
+            let _owner = owner;
             while !stopped.load(Ordering::Acquire) {
                 let (mut socket, _) = match listener.accept() {
                     Ok(s) => s,
@@ -376,6 +393,17 @@ mod tests {
         ));
         std::fs::write(&versioned, b"new")?;
         assert_eq!(adjacent_library(&executable), versioned);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_bridge_owner_cannot_replace_the_endpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("endpoint.json");
+        let _first = Bridge::start_at(egui::Context::default(), path.clone())?;
+        let before = std::fs::read(&path)?;
+        assert!(Bridge::start_at(egui::Context::default(), path.clone()).is_err());
+        assert_eq!(std::fs::read(&path)?, before);
         Ok(())
     }
 

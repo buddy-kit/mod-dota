@@ -280,6 +280,7 @@ pub struct BuddyApp {
     overlay_spell_slots: usize,
     visual_proof: bool,
     test_preview: bool,
+    embedded_live: bool,
     native_opacity: crate::native_overlay::Opacity,
     vulkan: vulkan::State,
     dev_note: dev::Editor,
@@ -347,8 +348,12 @@ impl BuddyApp {
         rx.attach(ctx);
         let mut toasts = toasts::Toasts::default();
         let embedded = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-process"))).unwrap_or(false);
-        let test_preview = offline || embedded || std::env::var("DOKA_UI_PREVIEW").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
-        let hotkeys = (!test_preview && crate::plugin::controls(ctx).is_none())
+        let preview = std::env::var("DOKA_UI_PREVIEW").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
+        let embedded_live = embedded && !offline && !preview && cfg!(target_os = "linux")
+            && ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-live"))).unwrap_or(false);
+        let test_preview = offline || preview || (embedded && !embedded_live);
+        // Embedded Linux only registers global shortcuts after choosing Vulkan.
+        let hotkeys = (!test_preview && !embedded && crate::plugin::controls(ctx).is_none())
             .then(|| hotkeys::Global::new(ctx, &mut toasts));
         let language = settings::general::hosted_language(ctx).unwrap_or(config.language);
         i18n::install(ctx, language);
@@ -440,7 +445,7 @@ impl BuddyApp {
             tab: Tab::Live,
             party_ui: Default::default(),
             pending_language: None,
-            overlay: !embedded && (visual_proof || prefs.enabled),
+            overlay: (!embedded || embedded_live) && (visual_proof || prefs.enabled),
             game_focus: Default::default(),
             overlay_viewport: None,
             interactive: false,
@@ -477,6 +482,7 @@ impl BuddyApp {
             overlay_spell_slots: 4,
             visual_proof,
             test_preview,
+            embedded_live,
             native_opacity: Default::default(),
             dev_note: Default::default(),
             overlay_editor: Default::default(),
@@ -613,19 +619,30 @@ impl BuddyApp {
         hotkeys::Shortcut::Mouse.apply(&mut self.overlay, &mut self.interactive);
     }
 
-    fn native_events(&mut self, ctx: &egui::Context) {
+    fn native_events(&mut self, ctx: &egui::Context, desktop_input: bool) {
         let hosted = crate::plugin::controls(ctx).is_some();
+        if self.embedded_live {
+            // A retained Dota child must not reserve another game's shortcuts.
+            let needs_keys = self.vulkan_selected() && self.game_focus.show_overlay(ctx, true);
+            if needs_keys && self.hotkeys.is_none() {
+                self.hotkeys = Some(hotkeys::Global::new(ctx, &mut self.toasts));
+            } else if !needs_keys {
+                self.hotkeys = None;
+            }
+        }
         if !hosted {
             let before_shortcut = (self.overlay, self.interactive);
             if let Some(global) = &mut self.hotkeys {
                 global.dispatch(&mut self.overlay, &mut self.interactive);
             }
-            hotkeys::focused(
-                ctx,
-                self.hotkeys.as_ref(),
-                &mut self.overlay,
-                &mut self.interactive,
-            );
+            if desktop_input {
+                hotkeys::focused(
+                    ctx,
+                    self.hotkeys.as_ref(),
+                    &mut self.overlay,
+                    &mut self.interactive,
+                );
+            }
             if before_shortcut != (self.overlay, self.interactive) {
                 self.vulkan.last_shortcut = Instant::now();
             }
@@ -1645,11 +1662,34 @@ impl BuddyApp {
     }
 
     pub fn background(&mut self, ctx: &egui::Context) {
-        self.poll_services(ctx);
+        self.poll_services(ctx, true);
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
-    fn poll_services(&mut self, ctx: &egui::Context) {
+    fn vulkan_selected(&self) -> bool {
+        self.prefs.mode == crate::vulkan_overlay::Mode::Vulkan
+            && !self.visual_proof && !self.test_preview
+    }
+
+    /// A process-isolated UI can stop receiving frames while its game remains active.
+    /// Poll the existing services without replaying stale desktop input.
+    pub(crate) fn embedded_idle(&mut self, ctx: &egui::Context) {
+        if !self.embedded_live { return; }
+        self.poll_services(ctx, false);
+        self.paint_vulkan_overlay(ctx, self.vulkan_selected());
+        if self.prefs_checked.elapsed() > Duration::from_millis(600) {
+            self.persist_prefs(false);
+            self.prefs_checked = Instant::now();
+        }
+    }
+
+    pub(crate) fn embedded_exit(&mut self) {
+        if self.embedded_live {
+            self.persist_prefs(true);
+        }
+    }
+
+    fn poll_services(&mut self, ctx: &egui::Context, desktop_input: bool) {
         if self
             .exit_requested
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1663,13 +1703,13 @@ impl BuddyApp {
             self.send(ClientCommand::SetOverlayTasks(tasks.clone()));
             self.last_overlay_tasks = Some(tasks);
         }
-        self.native_events(ctx);
+        self.native_events(ctx, desktop_input);
         self.poll_dota_setup();
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.send(ClientCommand::Refresh);
             self.last_refresh = Instant::now();
         }
-        if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
+        if desktop_input && ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let can_hide = self.tray.is_some();
             ctx.send_viewport_cmd(if can_hide {
@@ -1683,7 +1723,7 @@ impl BuddyApp {
 
 impl BuddyApp {
     pub fn draw(&mut self, ctx: &egui::Context, switcher: Option<&mut dyn FnMut(&mut egui::Ui)>) {
-        self.poll_services(ctx);
+        self.poll_services(ctx, true);
         let embedded = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-process"))).unwrap_or(false);
         let hosted = switcher.is_some();
         egui::TopBottomPanel::top("header")
@@ -1767,9 +1807,7 @@ impl BuddyApp {
         if !embedded && self.archive_overlay.is_some() && !self.quitting {
             self.archive_viewport(ctx);
         }
-        let vulkan_mode = self.prefs.mode == crate::vulkan_overlay::Mode::Vulkan
-            && !self.visual_proof
-            && !self.test_preview;
+        let vulkan_mode = self.vulkan_selected();
         // A Vulkan HUD is already inside the game. Never map a focusable desktop
         // viewport when its interaction mode changes on X11 (Xfwm can iconify the game).
         let enabled = vulkan::native_viewport_enabled(vulkan_mode, self.overlay, self.quitting);
@@ -1780,7 +1818,7 @@ impl BuddyApp {
         } else {
             self.game_focus.show_overlay(ctx, enabled)
         };
-        if !embedded { self.paint_vulkan_overlay(ctx, vulkan_mode); }
+        if !embedded || self.embedded_live { self.paint_vulkan_overlay(ctx, vulkan_mode); }
         if show_overlay {
             let mut builder = egui::ViewportBuilder::default()
                 .with_title(crate::game_focus::OVERLAY_TITLE)
