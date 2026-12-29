@@ -5,7 +5,7 @@ use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
 };
 use std::{
-    sync::mpsc::{self, Receiver},
+    sync::{Mutex, Once, atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver}},
     time::Duration,
 };
 
@@ -116,11 +116,59 @@ pub(super) struct Global {
     events: Receiver<Event>,
     registered: [bool; 2],
     stop_retry: Option<mpsc::Sender<()>>,
+    target_id: u64,
 }
 
 enum Event {
     Pressed(Shortcut),
     Retry,
+}
+
+// global-hotkey v0.7's event handler is a OnceCell, not a replaceable callback.
+// Install exactly once and replace the active delivery target when bindings or
+// Dota focus change. A stale manager's Drop must never clear a newer target.
+struct Target {
+    id: u64,
+    send: mpsc::Sender<Event>,
+    bindings: [HotKey; 2],
+    ctx: egui::Context,
+}
+static TARGET: Mutex<Option<Target>> = Mutex::new(None);
+static INSTALL: Once = Once::new();
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn route_global_event(event: GlobalHotKeyEvent) {
+    if event.state != HotKeyState::Pressed { return; }
+    let repaint = {
+        let target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        target.as_ref().and_then(|target| {
+            Shortcut::ALL.into_iter().find(|k| target.bindings[*k as usize].id() == event.id)
+                .filter(|key| target.send.send(Event::Pressed(*key)).is_ok())
+                .map(|_| target.ctx.clone())
+        })
+    };
+    if let Some(ctx) = repaint { wake(&ctx); }
+}
+
+fn set_target(send: mpsc::Sender<Event>, bindings: [HotKey; 2], ctx: egui::Context) -> u64 {
+    INSTALL.call_once(|| GlobalHotKeyEvent::set_event_handler(Some(route_global_event)));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(Target { id, send, bindings, ctx });
+    id
+}
+
+impl Drop for Global {
+    fn drop(&mut self) {
+        // Synchronously release the registered combination before a replacement
+        // tries to register it on another X11 connection or native helper HWND.
+        if let Some(manager) = &self.manager {
+            for (registered, binding) in self.registered.into_iter().zip(self.bindings) {
+                if registered { let _ = manager.unregister(binding); }
+            }
+        }
+        let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if target.as_ref().is_some_and(|active| active.id == self.target_id) { *target = None; }
+    }
 }
 
 fn wake(ctx: &egui::Context) {
@@ -136,24 +184,14 @@ impl Global {
 
     fn with_bindings(ctx: &egui::Context, toasts: &mut Toasts, bindings: [HotKey; 2]) -> Self {
         let (send, events) = mpsc::channel();
-        let key_send = send.clone();
-        let key_ctx = ctx.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.state == HotKeyState::Pressed
-                && let Some(key) = Shortcut::ALL
-                    .into_iter()
-                    .find(|k| bindings[*k as usize].id() == event.id)
-                && key_send.send(Event::Pressed(key)).is_ok()
-            {
-                wake(&key_ctx);
-            }
-        }));
+        let target_id = set_target(send.clone(), bindings, ctx.clone());
         let mut global = Self {
             manager: None,
             bindings,
             events,
             registered: [false; 2],
             stop_retry: None,
+            target_id,
         };
         global.register_missing(Some(toasts));
         if global.registered.contains(&false) {
@@ -309,6 +347,7 @@ mod tests {
             events,
             registered: [true, false],
             stop_retry: None,
+            target_id: 0,
         };
         let mut overlay = false;
         let mut mouse = false;
@@ -440,5 +479,21 @@ mod tests {
             global.dispatch(&mut overlay, &mut mouse);
             assert_eq!((overlay, mouse), state);
         }
+        // Recreate the manager (as focus loss or Apply does). The crate's OnceCell
+        // must continue routing to the new target, not the dropped receiver.
+        drop(global);
+        let remap = [Code::F22, Code::F23].map(|key| HotKey::new(Some(Modifiers::ALT | Modifiers::CONTROL | Modifiers::SHIFT), key));
+        let remap = std::array::from_fn(|i| HotKey { id: Shortcut::ALL[i].binding().id(), ..remap[i] });
+        let mut replacement = Global::with_bindings(&egui::Context::default(), &mut Toasts::default(), remap);
+        assert_eq!(replacement.registered, [true, true]);
+        let mut hwnd: HWND = std::ptr::null_mut();
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), Some(find_helper), (&mut hwnd as *mut HWND) as LPARAM);
+            assert!(!hwnd.is_null());
+            SendMessageW(hwnd, WM_HOTKEY, remap[1].id() as usize, (0x86 << 16) | 7);
+        }
+        let (mut overlay, mut mouse) = (false, false);
+        replacement.dispatch(&mut overlay, &mut mouse);
+        assert_eq!((overlay, mouse), (true, true));
     }
 }
