@@ -107,3 +107,7 @@ Vulkan. Native Steam is the supported
 initial target; Flatpak/container runtimes may require exposing the layer and endpoint
 paths inside their sandbox. HDR swapchains and non-graphics present queues currently
 leave the original frame untouched and report an unsupported-configuration error.
+
+### Custom overlay keyboard shortcuts
+
+Settings → Dota 2 connection and overlay → Overlay shortcuts accepts e.g. `Ctrl+Shift+F8` and `Alt+K`; Apply saves both. The defaults remain `Alt+D` and `Alt+I`. Bindings must differ; letters/digits need at least one modifier (Ctrl/Alt/Shift), and F1–F24 are supported. These apply to the global shortcuts, the focused fallback and the Vulkan input bridge. Escape still leaves interactive mode. The same values can be set in the Dota profile `ui.json`: `"hotkeys": { "overlay": "Ctrl+Shift+F8", "mouse": "Alt+K" }`. Invalid saved pairs restore the defaults without dropping the other settings. If OS registration conflicts with an existing shortcut, the affected key remains usable in the focused Buddy UI and registration is retried.

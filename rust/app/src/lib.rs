@@ -17,6 +17,7 @@ mod dev_notes;
 mod draft;
 mod entities;
 mod entity_tooltip;
+mod embedded_input;
 mod game_focus;
 mod game_reference;
 mod history_row;
@@ -151,6 +152,8 @@ fn run() -> Result<()> {
         runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         return result;
     }
+    #[cfg(target_os = "linux")]
+    let _desktop_owner = vulkan_overlay::desktop_owner()?;
     client::ensure_daemon(&dir, &cfg)?;
     let (command_tx, command_rx) = std::sync::mpsc::channel();
     let inbox = client::UiInbox::default();
@@ -161,16 +164,54 @@ fn run() -> Result<()> {
     result
 }
 
+// Only a host that preserves the child's lifecycle may opt in. Older Buddy
+// releases and all previews continue to use their existing UI-only mode.
+fn embedded_live_allowed(linux: bool, advertised: bool, offline: bool, preview: bool) -> bool {
+    linux && advertised && !offline && !preview
+}
+
+#[test]
+fn embedded_vulkan_is_opt_in_and_never_used_for_preview() {
+    assert!(embedded_live_allowed(true, true, false, false));
+    assert!(!embedded_live_allowed(true, false, false, false));
+    assert!(!embedded_live_allowed(false, true, false, false));
+    assert!(!embedded_live_allowed(true, true, true, false));
+    assert!(!embedded_live_allowed(true, true, false, true));
+}
+
 /// Experimental process-isolated egui UI. The Buddy platform owns the
-/// desktop surface; native overlays and secondary viewports are deliberately
-/// not opened in this rendering mode. The standalone executable is unchanged.
+/// desktop surface; native overlays and secondary viewports remain disabled.
+/// Linux permits an independent Vulkan bridge in the online child.
 fn embedded_plugin_ui(args: &[String]) -> Result<()> {
     let ctx = eframe::egui::Context::default();
     ctx.set_fonts(plugin::font_definitions());
     plugin::Desktop::apply_theme(&ctx);
     ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("buddy-embedded-process"), true));
+    let offline = args.iter().any(|s| s == "--offline");
+    let preview = std::env::var("DOKA_UI_PREVIEW").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
+    let advertised = std::env::var("BUDDY_DOTA_BACKGROUND_V1").is_ok_and(|v| v == "1");
+    let live = embedded_live_allowed(cfg!(target_os = "linux"), advertised, offline, preview);
+    ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("buddy-embedded-live"), live));
+    #[cfg(target_os = "linux")]
+    let _desktop_owner = if live {
+        match vulkan_overlay::desktop_owner() {
+            Ok(owner) => Some(owner),
+            Err(error) => {
+                // The host can render this status without opening another recorder client,
+                // hotkey manager or native window.
+                buddy_plugin_api::serve(&ctx, |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading("Dota Buddy is already running");
+                        ui.label(error.to_string());
+                        ui.label("Close the other Dota Buddy session, then restart Buddy.");
+                    });
+                })?;
+                return Ok(());
+            }
+        }
+    } else { None };
     let temporary;
-    let mut desktop = if args.iter().any(|s| s == "--offline") {
+    let mut desktop = if offline {
         let directory = if let Some(i) = args.iter().position(|s| s == "--data-dir") {
             std::path::PathBuf::from(args.get(i+1).ok_or_else(||anyhow::anyhow!("Missing --data-dir value"))?)
         } else {
@@ -181,7 +222,18 @@ fn embedded_plugin_ui(args: &[String]) -> Result<()> {
     } else {
         plugin::prepare()?.open(&ctx)
     };
-    buddy_plugin_api::serve(&ctx, |ctx| desktop.draw(ctx,None))?;
+    if live {
+        use std::{cell::RefCell, io, time::Duration};
+        let desktop = RefCell::new(desktop);
+        let input = embedded_input::IdleReader::stdin(Duration::from_millis(25), || {
+            desktop.borrow_mut().embedded_idle(&ctx);
+        });
+        let result = buddy_plugin_api::run(&ctx, input, io::stdout().lock(), |ctx| desktop.borrow_mut().draw(ctx, None));
+        desktop.borrow_mut().embedded_exit();
+        result?;
+    } else {
+        buddy_plugin_api::serve(&ctx, |ctx| desktop.draw(ctx,None))?;
+    }
     Ok(())
 }
 

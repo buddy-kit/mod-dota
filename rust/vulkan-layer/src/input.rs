@@ -93,14 +93,20 @@ pub(super) fn key(code: u32) -> Option<egui::Key> {
         39 => Key::ArrowRight,
         40 => Key::ArrowDown,
         46 => Key::Delete,
-        65 => Key::A,
-        67 => Key::C,
-        68 => Key::D,
-        73 => Key::I,
-        86 => Key::V,
-        88 => Key::X,
-        89 => Key::Y,
-        90 => Key::Z,
+        // User-remapped HUD shortcuts can be any physical letter, number or
+        // function key. Keep the existing pointer ownership rules unchanged.
+        48..=57 | 65..=90 => return Key::from_name(&char::from_u32(code)?.to_string()),
+        0x70..=0x87 => return Key::from_name(&format!("F{}", code - 0x70 + 1)),
         _ => return None,
     })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn remappable_windows_keys_reach_the_vulkan_bridge() {
+    assert_eq!(key(0x4b), Some(egui::Key::K));
+    assert_eq!(key(0x37), Some(egui::Key::Num7));
+    assert_eq!(key(0x77), Some(egui::Key::F8));
+    assert_eq!(key(0x87), Some(egui::Key::F24));
+    assert_eq!(key(0x88), None);
 }

@@ -49,11 +49,12 @@ impl BuddyApp {
         }
         let available = !preview && live_match.is_some() && interactive;
         let hint = if live_match.is_none() {
-            "Waiting for a match"
+            l.text("Waiting for a match").to_owned()
         } else if !interactive {
-            "Alt+I · Use overlay"
+            let key = crate::plugin::controls(&ctx).map_or_else(|| self.prefs.hotkeys.mouse.clone(), |(n, _)| n[1].clone());
+            l.text("Alt+I · Use overlay").replace("Alt+I", &key)
         } else {
-            "Developer note · click to mark this moment"
+            l.text("Developer note · click to mark this moment").to_owned()
         };
         let anchor = ui
             .scope(|ui| {
@@ -100,7 +101,7 @@ impl BuddyApp {
                 return;
             }
             if !available {
-                self.toasts.warning(l.text(hint).to_owned());
+                self.toasts.warning(hint.clone());
                 return;
             }
             if let Some(s) = self.snapshot.as_ref() {
@@ -131,7 +132,7 @@ impl BuddyApp {
         if !self.dev_note.open {
             if egui::Tooltip::should_show_tooltip(&anchor, false) {
                 crate::overlay_tooltip::at_button(&anchor, anchor.id.with("hint"), false, |ui| {
-                    ui.label(l.text(hint));
+                    ui.label(&hint);
                 });
             }
             return;

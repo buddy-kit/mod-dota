@@ -199,7 +199,7 @@ impl BuddyApp {
                 .on_hover_text(l.text("Overlay profile"));
                 switch(ui, &mut self.overlay, l.text("Overlay")).on_hover_text(
                     crate::plugin::controls(ui.ctx())
-                        .map_or_else(|| "Alt+D".to_owned(), |(n, _)| n[0].clone()),
+                        .map_or_else(|| self.prefs.hotkeys.overlay.clone(), |(n, _)| n[0].clone()),
                 );
             });
         });

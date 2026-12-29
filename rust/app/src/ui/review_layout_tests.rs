@@ -138,6 +138,7 @@ pub(super) fn archived_app() -> (BuddyApp, Receiver<ClientCommand>, tempfile::Te
         overlay_spell_slots: 4,
         visual_proof: false,
         test_preview: false,
+        embedded_live: false,
         native_opacity: Default::default(),
         dev_note: Default::default(),
         overlay_editor: Default::default(),

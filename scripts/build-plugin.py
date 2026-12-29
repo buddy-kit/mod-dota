@@ -61,6 +61,8 @@ def main():
         shutil.copy2(artifacts / "dk2b_vulkan_layer.dll", exe.parent)
     elif is_linux:
         shutil.copy2(artifacts / "libdk2b_vulkan_layer.so", exe.parent)
+        # Host may preserve this child across game UI switches.
+        (stage / "buddy-background-v1").write_text("dota-vulkan\n", encoding="utf-8")
         # Arch ships a newer libxdo SONAME than Ubuntu builders. Neither
         # game interaction nor our tray menu uses libxdo, so reject a
         # reintroduced native dependency before publishing the immutable ZIP.

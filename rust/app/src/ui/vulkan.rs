@@ -208,6 +208,7 @@ impl BuddyApp {
         for event in &incoming.events {
             if let egui::Event::Key {
                 key,
+                physical_key,
                 pressed: true,
                 repeat: false,
                 modifiers,
@@ -226,11 +227,7 @@ impl BuddyApp {
                                 }
                             })
                     } else {
-                        match (*key, modifiers.alt) {
-                            (egui::Key::D, true) => Some(hotkeys::Shortcut::Overlay),
-                            (egui::Key::I, true) => Some(hotkeys::Shortcut::Mouse),
-                            _ => None,
-                        }
+                        self.prefs.hotkeys.shortcut(physical_key.unwrap_or(*key), *modifiers)
                     };
                     if let Some(shortcut) = shortcut {
                         shortcut.apply(&mut self.overlay, &mut self.interactive);
