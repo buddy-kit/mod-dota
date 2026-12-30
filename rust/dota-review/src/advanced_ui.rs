@@ -1837,16 +1837,26 @@ pub(super) fn objective_damage(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Ic
     });
 }
 #[derive(Clone, Copy, Debug)]
-struct FightMarker {
-    slot: usize,
-    anchor: egui::Pos2,
-    card: egui::Rect,
+pub(super) struct FightMarker {
+    pub(super) slot: usize,
+    pub(super) anchor: egui::Pos2,
+    pub(super) card: egui::Rect,
 }
 
 fn fight_markers(
     map: egui::Rect,
     positions: &[Option<[f64; 2]>; 10],
     bounds: (f64, f64, f64, f64),
+) -> Vec<FightMarker> {
+    let w = (map.width() * 0.075).clamp(13., 28.);
+    anchored_markers(map, positions, bounds, vec2(w, w * 0.65))
+}
+
+pub(super) fn anchored_markers(
+    map: egui::Rect,
+    positions: &[Option<[f64; 2]>; 10],
+    bounds: (f64, f64, f64, f64),
+    size: egui::Vec2,
 ) -> Vec<FightMarker> {
     let (min_x, max_x, min_y, max_y) = bounds;
     if ![min_x, max_x, min_y, max_y].iter().all(|n| n.is_finite())
@@ -1878,8 +1888,7 @@ fn fight_markers(
     // Portrait cards are intentionally small, rectangular and independent of
     // the map's world scale. A collision only displaces the card, never the
     // recorded anchor; leaders connect displaced cards to their exact points.
-    let w = (map.width() * 0.075).clamp(13., 28.);
-    let size = vec2(w, w * 0.65);
+    let size = size.min(map.size() - vec2(6., 6.));
     let step = size + vec2(5., 5.);
     let safe = map.shrink(3.);
     let card_at = |center: egui::Pos2| egui::Rect::from_center_size(center, size);

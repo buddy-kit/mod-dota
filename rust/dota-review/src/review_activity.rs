@@ -857,7 +857,7 @@ fn map(
     requested
 }
 
-fn circular_portrait(
+pub(crate) fn circular_portrait(
     painter: &egui::Painter,
     center: Pos2,
     radius: f32,

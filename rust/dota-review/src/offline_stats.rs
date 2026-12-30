@@ -2420,6 +2420,7 @@ fn movement(
     icons: &mut dyn Icons,
     background: Option<&crate::review_map::MapBackground>,
     clock: Option<f64>,
+    linked: bool,
 ) -> Option<f64> {
     section(
         ui,
@@ -2427,11 +2428,12 @@ fn movement(
         "Travel distance excludes teleports and recording gaps.",
     );
     let mode = submode(ui, "movement", &["Summary", "Comparison"]);
-    movement_map::show(ui, s, icons, background, clock, mode)
+    movement_map::show(ui, s, icons, background, clock, linked, mode)
 }
 
 /// The same renderer is shared by the desktop and report viewer. Supplying an
 /// archive cursor links map markers and the selected route to the outer timeline.
+/// The outer timeline owns seeking even during a transient missing clock.
 pub fn show_movement_with_map(
     ui: &mut Ui,
     s: &OfflineStats,
@@ -2440,7 +2442,7 @@ pub fn show_movement_with_map(
     clock: Option<f64>,
 ) -> Option<f64> {
     bounded_page(ui, "movement-map-page", |ui| {
-        movement(ui, s, icons, background, clock)
+        movement(ui, s, icons, background, clock, true)
     })
     .0
 }
@@ -3037,7 +3039,7 @@ pub fn show(ui: &mut Ui, tab: Tab, stats: &OfflineStats, icons: &mut dyn Icons) 
         Tab::Control => control(ui, stats, icons),
         Tab::Economy => seek = economy(ui, stats, icons),
         Tab::Casts => casts(ui, stats, icons),
-        Tab::Movement => seek = movement(ui, stats, icons, None, None),
+        Tab::Movement => seek = movement(ui, stats, icons, None, None, false),
         Tab::Objectives => seek = objectives(ui, stats, icons),
         Tab::Laning => seek = advanced_ui::laning(ui, stats, icons),
         Tab::Teamfights => seek = advanced_ui::teamfights(ui, stats, icons, None),
