@@ -35,8 +35,9 @@ fn current(
     cursor: Option<f64>,
     icons: &mut dyn Icons,
     catalog: &dyn Catalog,
-) {
+) -> Option<f64> {
     let active = current_revision(history, cursor);
+    let mut seek = None;
     egui::Frame::new()
         .fill(Color32::from_rgb(42, 58, 50))
         .corner_radius(3.)
@@ -46,7 +47,21 @@ fn current(
             ui.horizontal(|ui| {
                 ui.colored_label(GREEN, glyph("clock-counter-clockwise"));
                 if let Some(stamp) = active.and_then(|entry| entry.clock) {
-                    ui.small(RichText::new(clock_label(stamp)).monospace().color(GREEN));
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(clock_label(stamp))
+                                    .small()
+                                    .monospace()
+                                    .color(GREEN),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(tr(ui, "Jump to recommendation"))
+                        .clicked()
+                    {
+                        seek = Some(stamp);
+                    }
                 }
                 ui.add(
                     egui::Label::new(
@@ -124,6 +139,7 @@ fn current(
             active.map(|r| r.id),
         )
     });
+    seek
 }
 
 pub fn show(
@@ -150,7 +166,7 @@ pub fn show(
                 )
                 .on_hover_text(tr(ui, "AI recommendation history"));
             });
-            current(ui, history, cursor, icons, catalog);
+            let current_seek = current(ui, history, cursor, icons, catalog);
             ui.separator();
             list(
                 ui,
@@ -160,6 +176,7 @@ pub fn show(
                 icons,
                 catalog,
             )
+            .or(current_seek)
         })
         .inner
 }
@@ -171,7 +188,7 @@ pub fn compact(
     icons: &mut dyn Icons,
     catalog: &dyn Catalog,
 ) -> Option<f64> {
-    current(ui, history, cursor, icons, catalog);
+    let current_seek = current(ui, history, cursor, icons, catalog);
     let button = ui.add_sized(
         [ui.available_width(), 22.],
         egui::Button::new(format!(
@@ -197,6 +214,7 @@ pub fn compact(
             clock
         })
         .and_then(|result| result.inner)
+        .or(current_seek)
 }
 
 fn list(
