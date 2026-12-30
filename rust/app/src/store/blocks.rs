@@ -192,11 +192,14 @@ pub fn recording_bytes(db: &Connection, id: i64) -> Result<u64> {
     ] {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
-            [table], |r| r.get(0),
+            [table],
+            |r| r.get(0),
         )?;
         if exists {
             // Names are static above, never supplied by a user or packet.
-            let query = format!("SELECT COALESCE(SUM(octet_length({column})),0) FROM main.{table} WHERE match_id=?1");
+            let query = format!(
+                "SELECT COALESCE(SUM(octet_length({column})),0) FROM main.{table} WHERE match_id=?1"
+            );
             let bytes: u64 = db.query_row(&query, [id], |r| r.get(0))?;
             total = total.saturating_add(bytes);
         }
@@ -207,19 +210,24 @@ pub fn recording_bytes(db: &Connection, id: i64) -> Result<u64> {
 mod tests {
     use super::*;
     #[test]
-    fn recording_bytes_includes_enrichment_and_legacy_schema_without_external_file_size() -> Result<()> {
+    fn recording_bytes_includes_enrichment_and_legacy_schema_without_external_file_size()
+    -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE gsi_packets(match_id INTEGER,raw_json TEXT);
-            INSERT INTO gsi_packets VALUES(1,'abc'),(2,'other');")?;
+        db.execute_batch(
+            "CREATE TABLE gsi_packets(match_id INTEGER,raw_json TEXT);
+            INSERT INTO gsi_packets VALUES(1,'abc'),(2,'other');",
+        )?;
         assert_eq!(recording_bytes(&db, 1)?, 3);
-        db.execute_batch("CREATE TABLE match_offline_replay(match_id INTEGER,file_size INTEGER,body TEXT);
+        db.execute_batch(
+            "CREATE TABLE match_offline_replay(match_id INTEGER,file_size INTEGER,body TEXT);
             INSERT INTO match_offline_replay VALUES(1,1000000000,'ab'),(2,1000000000,'other');
             CREATE TABLE match_offline_replay_blocks(match_id INTEGER,body BLOB);
             INSERT INTO match_offline_replay_blocks VALUES(1,x'001122'),(1,x'3344'),(2,x'ffffffff');
             CREATE TABLE teammate_changes(match_id INTEGER,body TEXT);
             INSERT INTO teammate_changes VALUES(1,'abcd');
             CREATE TABLE match_references(match_id INTEGER,bundle TEXT);
-            INSERT INTO match_references VALUES(1,'xyz');")?;
+            INSERT INTO match_references VALUES(1,'xyz');",
+        )?;
         assert_eq!(recording_bytes(&db, 1)?, 17);
         Ok(())
     }
@@ -283,15 +291,41 @@ pub fn ready(db: &Connection, id: i64) -> Result<bool> {
     let key = review_key(db, id)?;
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM match_review_index WHERE match_id=?1 AND version=?2 AND head=?3 AND plans=?4 AND events=?5)",params![id,REVIEW_VERSION,key.0,key.1,key.2],|r|r.get(0))?)
 }
-pub fn cached_review(db: &Connection, id: i64) -> Result<Option<dota_review::report::ReviewIndex>> {
-    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='match_review_index' AND type='table')",[],|r|r.get(0))?;
-    if !exists {
-        return Ok(None);
+#[derive(Default)]
+pub(crate) struct ReviewCache(Option<(i64, ReviewKey, dota_review::report::ReviewIndex)>);
+impl ReviewCache {
+    pub fn get(
+        &mut self,
+        db: &Connection,
+        id: i64,
+    ) -> Result<Option<dota_review::report::ReviewIndex>> {
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='match_review_index' AND type='table')",[],|r|r.get(0))?;
+        if !exists {
+            self.0 = None;
+            return Ok(None);
+        }
+        let key = review_key(db, id)?;
+        let ready:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM match_review_index WHERE match_id=?1 AND version=?2 AND head=?3 AND plans=?4 AND events=?5)",params![id,REVIEW_VERSION,key.0,key.1,key.2],|r|r.get(0))?;
+        if !ready {
+            self.0 = None;
+            return Ok(None);
+        }
+        if let Some((old_id, old_key, index)) = &self.0
+            && *old_id == id
+            && *old_key == key
+        {
+            return Ok(Some(index.clone()));
+        }
+        let raw:Option<String>=db.query_row("SELECT body FROM match_review_index WHERE match_id=?1 AND version=?2 AND head=?3 AND plans=?4 AND events=?5",params![id,REVIEW_VERSION,key.0,key.1,key.2],|r|r.get(0)).optional()?;
+        let index =
+            raw.and_then(|s| serde_json::from_str::<dota_review::report::ReviewIndex>(&s).ok());
+        self.0 = index.as_ref().map(|index| (id, key, index.clone()));
+        Ok(index)
     }
-    let key = review_key(db, id)?;
-    let row:Option<String>=db.query_row("SELECT body FROM match_review_index WHERE match_id=?1 AND version=?2 AND head=?3 AND plans=?4 AND events=?5",
-        params![id,REVIEW_VERSION,key.0,key.1,key.2],|r|r.get(0)).optional()?;
-    Ok(row.and_then(|s| serde_json::from_str(&s).ok()))
+}
+#[cfg(test)]
+pub fn cached_review(db: &Connection, id: i64) -> Result<Option<dota_review::report::ReviewIndex>> {
+    ReviewCache::default().get(db, id)
 }
 /// Precompute a finished recording's review on an independent WAL reader.
 /// Never block ingestion or publish a stale index if another packet arrived.

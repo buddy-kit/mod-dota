@@ -20,6 +20,8 @@ pub struct Store {
     local_game: Option<local_resume::Capture>,
     history_tail_cache: std::cell::RefCell<std::collections::HashMap<i64, (i64, i64, bool)>>,
     review_cache: std::cell::RefCell<crate::replay::TimelineCache>,
+    materialized_review_cache: std::cell::RefCell<blocks::ReviewCache>,
+    offline_replay_cache: std::cell::RefCell<offline_replay::SeekCache>,
     recommendation_cache: std::cell::RefCell<crate::replay::RecommendationCache>,
     activity_cache: std::cell::RefCell<activity_analytics::ActivityCache>,
     death_cache: std::cell::RefCell<death_analytics::DeathCache>,
@@ -196,6 +198,8 @@ impl Store {
             local_game: None,
             history_tail_cache: Default::default(),
             review_cache: Default::default(),
+            materialized_review_cache: Default::default(),
+            offline_replay_cache: Default::default(),
             recommendation_cache: Default::default(),
             graph_cache: Default::default(),
             activity_cache: Default::default(),
@@ -250,6 +254,8 @@ impl Store {
             local_game: None,
             history_tail_cache: Default::default(),
             review_cache: Default::default(),
+            materialized_review_cache: Default::default(),
+            offline_replay_cache: Default::default(),
             recommendation_cache: Default::default(),
             graph_cache: Default::default(),
             activity_cache: Default::default(),
@@ -508,7 +514,7 @@ impl Store {
         // Seeking does not change the size of a recording. SQLite's octet_length
         // reads the stored byte length without loading each JSON payload.
         let bytes = blocks::recording_bytes(&self.db, id)?;
-        let cached = blocks::cached_review(&self.db, id)?;
+        let cached = self.materialized_review_cache.borrow_mut().get(&self.db,id)?;
         let pending = progressive && cached.is_none() && blocks::closed(&self.db, id)?;
         let index = match cached {
             Some(index) => index,
@@ -541,7 +547,7 @@ impl Store {
             clock_bounds,
             requested_clock,
         };
-        if let Err(e) = offline_replay::apply(&self.db, &mut detail) {
+        if let Err(e) = self.offline_replay_cache.borrow_mut().apply(&self.db, &mut detail) {
             eprintln!("Offline replay review: {e:#}");
         }
         Ok(detail)

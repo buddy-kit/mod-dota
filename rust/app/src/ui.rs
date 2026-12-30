@@ -509,7 +509,7 @@ impl BuddyApp {
         let batch = self.rx.take();
         let changed = batch.snapshot.is_some() || batch.live.is_some() || batch.team.is_some();
         let previous_match = self.snapshot.as_ref().and_then(|s| s.live_match_id);
-        if let Some(snapshot) = batch.snapshot {
+        if let Some(mut snapshot) = batch.snapshot {
             self.report_updates(&snapshot, ctx);
             self.settings_ui.observe_save(&snapshot);
             if snapshot.ai_settings_saved {
@@ -561,6 +561,18 @@ impl BuddyApp {
                     "An older daemon is running. Quit the agent and launch the updated binary."
                         .into(),
                 );
+            }
+            // Older full responses can arrive after the user has moved the
+            // authoritative rail. Preserve the last accepted detail for this
+            // match until the requested cursor arrives; never replay queued frames.
+            if let Some(target)=self.review_target
+                && snapshot.selected.as_ref().is_none_or(|detail|detail.summary.id!=target.id || detail.requested_clock!=target.clock)
+            {
+                snapshot.selected=if snapshot.matches.iter().any(|m|m.id==target.id){self.snapshot.as_mut().and_then(|old|{
+                    if old.selected.as_ref().is_some_and(|detail|detail.summary.id==target.id){
+                        if let Some(snapshot)=std::sync::Arc::get_mut(old){snapshot.selected.take()}else{old.selected.clone()}
+                    }else{None}
+                })}else{None};
             }
             let snapshot = std::sync::Arc::new(snapshot);
             self.snapshot = Some(snapshot);
