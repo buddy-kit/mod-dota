@@ -2217,6 +2217,27 @@ fn sending_report_from_history_freezes_the_displayed_packet_and_chat_choice() {
 }
 
 #[test]
+fn report_form_cancel_targets_exact_pending_report() {
+    let size = egui::vec2(1280., 780.);
+    let (mut app, commands, _dir) = archived_app();
+    let ctx = egui::Context::default();
+    std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap()).report_endpoint =
+        iroh::SecretKey::generate().public().to_string();
+    frame(&ctx, &mut app, size, vec![]);
+    let initial = frame(&ctx, &mut app, size, vec![]);
+    click(&ctx, &mut app, size,
+        visible(&initial, crate::phosphor::glyph("warning"), size).rect.center());
+    frame(&ctx, &mut app, size, vec![]);
+    let form = frame(&ctx, &mut app, size, vec![]);
+    click(&ctx, &mut app, size, visible(&form, "Send report", size).rect.center());
+    let ClientCommand::SendReport(draft) = commands.try_recv().unwrap() else { panic!("expected report") };
+    let pending = frame(&ctx, &mut app, size, vec![]);
+    click(&ctx, &mut app, size, visible(&pending, "Cancel", size).rect.center());
+    let ClientCommand::CancelReport(id) = commands.try_recv().unwrap() else { panic!("expected cancel") };
+    assert_eq!(id, draft.report_id);
+}
+
+#[test]
 fn pause_review_dismisses_for_this_pause_and_rearms_after_resume() {
     let (mut app, _commands, _directory) = archived_app();
     let ctx = egui::Context::default();

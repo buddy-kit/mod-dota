@@ -14,7 +14,15 @@ pub(crate) fn export(
     comment: &str,
     include_chat: bool,
 ) -> Result<Report> {
-    export_impl(path, match_id, cursor, id, comment, include_chat, false, None)
+    export_cancellable(path, match_id, cursor, id, comment, include_chat, &|| Ok(()))
+}
+
+/// Diagnostic report export checks the cancellation flag between raw packets.
+pub(crate) fn export_cancellable(
+    path: &Path, match_id: i64, cursor: ReviewCursor, id: &str,
+    comment: &str, include_chat: bool, check: &dyn Fn() -> Result<()>,
+) -> Result<Report> {
+    export_impl(path, match_id, cursor, id, comment, include_chat, false, None, check)
 }
 
 /// Buddy friend shares contain one selected game's recording, not a diagnostic
@@ -31,7 +39,7 @@ pub(crate) fn export_for_share_with_preview(
 ) -> Result<(Report, Vec<buddy_plugin_api::share::Series>, Option<crate::shared_match::PreviewInventory>, u64)> {
     let mut metrics = ShareMetrics::default();
     let report = export_impl(path, match_id, cursor,
-        &uuid::Uuid::new_v4().to_string(), "", false, true, Some(&mut metrics))?;
+        &uuid::Uuid::new_v4().to_string(), "", false, true, Some(&mut metrics), &|| Ok(()))?;
     let (series, inventory) = metrics.preview.finish_with_inventory();
     Ok((report, series, inventory, metrics.source_bytes))
 }
@@ -51,7 +59,9 @@ fn export_impl(
     include_chat: bool,
     share_only: bool,
     mut metrics: Option<&mut ShareMetrics>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<Report> {
+    check()?;
     let comment = comment.trim();
     ensure!(
         comment.len() <= dk2b_report_types::MAX_COMMENT_BYTES,
@@ -93,6 +103,7 @@ fn export_impl(
     }
     let mut combat = crate::kill_events::history(&db, match_id)?;
     let offline = crate::store::offline_replay::ExportReplay::load(&db, match_id)?;
+    check()?;
     if let Some(replay) = offline.as_ref() {
         replay.combat(&mut combat);
     }
@@ -123,7 +134,7 @@ fn export_impl(
             packet_id: cursor.packet_id,
             requested_clock: cursor.requested_clock,
         },
-        packets: packets(&db, match_id, &hero, offline.as_ref(), share_only, metrics.map(|m| &mut m.preview))?,
+        packets: packets(&db, match_id, &hero, offline.as_ref(), share_only, metrics.map(|m| &mut m.preview), check)?,
         plans: if share_only {
             Vec::new()
         } else {
@@ -145,6 +156,7 @@ fn export_impl(
             "sessions": sessions(&db, match_id)?,
         }),
     };
+    check()?;
     db.commit()?;
     if share_only {
         // Packets were scrubbed immediately after enrichment; the rest of the
@@ -239,6 +251,7 @@ fn packets(
     offline: Option<&crate::store::offline_replay::ExportReplay>,
     share_only: bool,
     mut preview: Option<&mut crate::shared_match::PreviewSeries>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<Packet>> {
     // The full recursive scrub removes all auth keys after enrichment. Avoid
     // SQLite's separate JSON parse on the share path (diagnostics unchanged).
@@ -253,6 +266,7 @@ fn packets(
     let mut rows = q.query([id])?;
     let mut packets = Vec::new();
     while let Some(row) = rows.next()? {
+        check()?;
         let clock = row.get(3)?;
         let mut raw: String = row.get(4)?;
         if offline.is_some() || share_only {

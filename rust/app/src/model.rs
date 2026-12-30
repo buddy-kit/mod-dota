@@ -220,6 +220,8 @@ pub struct ReportDraft {
 pub enum ReportStatus {
     Preparing,
     Sending,
+    Cancelling,
+    Cancelled,
     Sent,
     Failed,
 }
@@ -505,6 +507,7 @@ pub enum ClientCommand {
     DeleteDevNote(String),
     FinishDevNote(String),
     SendReport(ReportDraft),
+    CancelReport(String),
     SubscribeTeamUpdates,
     SimulateOverlay {
         request_id: String,
