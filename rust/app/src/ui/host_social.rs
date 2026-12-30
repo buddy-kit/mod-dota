@@ -97,6 +97,7 @@ fn host_friend_display_never_guesses_game_identity_or_grants_contacts() {
             Friend {
                 name: "Mira".into(),
                 game_peers: BTreeMap::from([("dota2".into(), "dota-a".into())]),
+                ..Default::default()
             },
         ),
         (
@@ -104,6 +105,7 @@ fn host_friend_display_never_guesses_game_identity_or_grants_contacts() {
             Friend {
                 name: "Raven".into(),
                 game_peers: BTreeMap::from([("ravenswatch".into(), "raven-b".into())]),
+                ..Default::default()
             },
         ),
         (
@@ -111,6 +113,7 @@ fn host_friend_display_never_guesses_game_identity_or_grants_contacts() {
             Friend {
                 name: "Duplicate 1".into(),
                 game_peers: BTreeMap::from([("dota2".into(), "dota-duplicate".into())]),
+                ..Default::default()
             },
         ),
         (
@@ -118,6 +121,7 @@ fn host_friend_display_never_guesses_game_identity_or_grants_contacts() {
             Friend {
                 name: "Duplicate 2".into(),
                 game_peers: BTreeMap::from([("dota2".into(), "dota-duplicate".into())]),
+                ..Default::default()
             },
         ),
     ]));
