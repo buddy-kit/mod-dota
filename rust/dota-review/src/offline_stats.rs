@@ -3641,6 +3641,16 @@ mod tests {
             let ctx = egui::Context::default();
             ctx.style_mut(theme::theme);
             let mut fonts = egui::FontDefinitions::default();
+            // The portable crate intentionally disables egui's default fonts.
+            // Use the same bundled body fallback as the actual desktop app,
+            // so measured text widths are real on every test platform.
+            fonts.font_data.insert(
+                "review-test-body".into(),
+                egui::FontData::from_static(include_bytes!("../../app/assets/noto-sans-jp/NotoSansJP-Regular.otf")).into(),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().insert(0, "review-test-body".into());
+            }
             theme::add_display_font(&mut fonts);
             crate::phosphor::install(&mut fonts);
             ctx.set_fonts(fonts);
@@ -3660,7 +3670,10 @@ mod tests {
             let rect = |key| ctx.data(|d| d.get_temp::<egui::Rect>(key)).expect("rendered tab");
             let main = |tab| rect(egui::Id::new(("review-main-tab-test", tab)));
             let main_rects: Vec<_> = Tab::ALL.into_iter().chain(Some(Tab::Chat)).map(main).collect();
-            for r in &main_rects { assert!(r.left() >= 0. && r.right() <= width + 1., "clipped tab: {r:?}"); }
+            for r in &main_rects {
+                assert!(r.left() >= 0. && r.right() <= width + 1., "clipped tab: {r:?}");
+                assert!(r.width() > 30., "tab text must have a real font: {r:?}");
+            }
             for (i, a) in main_rects.iter().enumerate() {
                 assert!(main_rects.iter().skip(i+1).all(|b| !a.intersects(*b)), "overlap: {main_rects:?}");
             }
