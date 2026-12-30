@@ -10,6 +10,51 @@ pub struct MapBackground {
     pub approximate: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WorldBounds {
+    pub(crate) x0: f64,
+    pub(crate) x1: f64,
+    pub(crate) y0: f64,
+    pub(crate) y1: f64,
+}
+
+impl WorldBounds {
+    pub(crate) fn calibrated(background: Option<&MapBackground>) -> Self {
+        background
+            .map(|b| Self {
+                x0: b.min_x,
+                x1: b.max_x,
+                y0: b.min_y,
+                y1: b.max_y,
+            })
+            .filter(|b| {
+                [b.x0, b.x1, b.y0, b.y1].iter().all(|v| v.is_finite()) && b.x0 < b.x1 && b.y0 < b.y1
+            })
+            .unwrap_or(Self {
+                x0: -10000.,
+                x1: 10000.,
+                y0: -10000.,
+                y1: 10000.,
+            })
+    }
+
+    pub(crate) fn project(self, rect: egui::Rect, x: f64, y: f64) -> Option<egui::Pos2> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < self.x0
+            || x > self.x1
+            || y < self.y0
+            || y > self.y1
+        {
+            return None;
+        }
+        Some(egui::pos2(
+            rect.left() + rect.width() * ((x - self.x0) / (self.x1 - self.x0)) as f32,
+            rect.top() + rect.height() * ((self.y1 - y) / (self.y1 - self.y0)) as f32,
+        ))
+    }
+}
+
 pub fn verified_build(raw: &Value) -> Option<&'static str> {
     crate::lanes::verified_742a_build(raw)
 }

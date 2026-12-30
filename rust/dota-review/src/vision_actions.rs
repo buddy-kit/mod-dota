@@ -130,7 +130,7 @@ pub fn show_at_clock(
 
 /// The review page is deliberately bounded; the map has an independent slot,
 /// so a scrollable log or mode change cannot push it out of view.
-fn split_body(body: egui::Rect, gap: f32) -> (egui::Rect, egui::Rect) {
+pub(crate) fn split_body(body: egui::Rect, gap: f32) -> (egui::Rect, egui::Rect) {
     if body.width() >= 680. {
         let map_width = (body.height().max(240.) + 8.)
             .min(body.width() * 0.48)
@@ -153,7 +153,7 @@ fn split_body(body: egui::Rect, gap: f32) -> (egui::Rect, egui::Rect) {
     }
 }
 
-fn bounded_child(parent: &mut Ui, rect: egui::Rect, id: &'static str) -> Ui {
+pub(crate) fn bounded_child(parent: &mut Ui, rect: egui::Rect, id: &'static str) -> Ui {
     let mut child = parent.new_child(
         egui::UiBuilder::new()
             .id_salt(id)

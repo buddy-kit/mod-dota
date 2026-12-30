@@ -18,6 +18,10 @@ pub struct OfflineStats {
     pub evidence: Evidence,
     pub advanced: crate::advanced_stats::AdvancedStats,
     pub vision_actions: crate::vision_actions::VisionActions,
+    /// Existing replay-index trajectories, attached only to a review response.
+    /// Older serialized stats omit this field; import offline_tracks separately.
+    #[serde(skip_serializing_if = "crate::replay_tracks::is_empty")]
+    pub movement_tracks: crate::replay_tracks::Tracks,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -600,6 +604,12 @@ impl Tab {
     }
 }
 impl OfflineStats {
+    pub fn attach_movement_tracks(&mut self, tracks: &crate::replay_tracks::Tracks) {
+        // Avoid replacing newer data with an empty legacy replay index.
+        if !crate::replay_tracks::is_empty(tracks) {
+            self.movement_tracks.clone_from(tracks);
+        }
+    }
     pub fn has_data(&self) -> bool {
         self.players.iter().any(|p| p.hero.is_some()) && self.last_clock.is_some()
     }
@@ -2321,102 +2331,38 @@ fn casts(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
     });
     unknown_note(ui);
 }
-fn movement(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
+#[path = "movement_map.rs"]
+mod movement_map;
+
+fn movement(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    background: Option<&crate::review_map::MapBackground>,
+    clock: Option<f64>,
+) -> Option<f64> {
     section(
         ui,
         "Movement",
         "Travel distance excludes teleports and recording gaps.",
     );
     let mode = submode(ui, "movement", &["Summary", "Comparison"]);
-    let distance = std::array::from_fn(|i| {
-        let p = &s.players[i];
-        (p.observed_alive_seconds > 0.).then_some(p.observed_distance.max(0.))
-    });
-    let alive = std::array::from_fn(|i| {
-        let p = &s.players[i];
-        (p.observed_alive_seconds > 0.).then_some(p.observed_alive_seconds)
-    });
-    let moving = std::array::from_fn(|i| {
-        let p = &s.players[i];
-        (p.observed_alive_seconds > 0.)
-            .then(|| (p.walking_seconds / p.observed_alive_seconds).clamp(0., 1.) * 100.)
-    });
-    let jumps = numbers(s, |p| {
-        (p.observed_alive_seconds > 0.).then_some(p.discontinuities)
-    });
-    if mode == 0 {
-        stats_surface().inner_margin(7.).show(ui, |ui| {
-            data_table(
-                ui,
-                "offline_movement_grid",
-                &[
-                    "Hero",
-                    "Distance (map units)",
-                    "Alive time",
-                    "Moving share",
-                    "Position jumps",
-                ],
-                &[1.6, 1.3, 1., 1.2, 0.9],
-                565.,
-                10,
-                TableSort::new(1, true),
-                |i, col| {
-                    if col == 0 {
-                        hero_sort(s, i)
-                    } else {
-                        sort_number([distance, alive, moving, jumps][col - 1][i])
-                    }
-                },
-                |ui, i, col| match col {
-                    0 => hero_cell(ui, i, &s.players[i], icons),
-                    1 => ranked_label(ui, &distance, i, integer, RankCue::Descriptive),
-                    2 => ranked_label(ui, &alive, i, crate::clock_label, RankCue::None),
-                    3 => ranked_label(ui, &moving, i, |v| format!("{v:.0}%"), RankCue::Descriptive),
-                    _ => ranked_label(ui, &jumps, i, integer, RankCue::None),
-                },
-            );
-        });
-        unknown_note(ui);
-        return;
-    }
-    if ui.available_width() >= 1050. {
-        ui.columns(3, |cols| {
-            bar_compare(
-                &mut cols[0],
-                s,
-                "Distance (map units)",
-                distance,
-                integer,
-                icons,
-            );
-            bar_compare(
-                &mut cols[1],
-                s,
-                "Moving share",
-                moving,
-                |v| format!("{v:.0}%"),
-                icons,
-            );
-            bar_compare(
-                &mut cols[2],
-                s,
-                "Alive time",
-                alive,
-                crate::clock_label,
-                icons,
-            );
-        });
-    } else {
-        half_panels(ui, |ui, left| {
-            if left {
-                bar_compare(ui, s, "Distance (map units)", distance, integer, icons)
-            } else {
-                bar_compare(ui, s, "Moving share", moving, |v| format!("{v:.0}%"), icons)
-            }
-        });
-        bar_compare(ui, s, "Alive time", alive, crate::clock_label, icons);
-    }
-    unknown_note(ui);
+    movement_map::show(ui, s, icons, background, clock, mode)
+}
+
+/// The same renderer is shared by the desktop and report viewer. Supplying an
+/// archive cursor links map markers and the selected route to the outer timeline.
+pub fn show_movement_with_map(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    background: Option<&crate::review_map::MapBackground>,
+    clock: Option<f64>,
+) -> Option<f64> {
+    bounded_page(ui, "movement-map-page", |ui| {
+        movement(ui, s, icons, background, clock)
+    })
+    .0
 }
 impl ObjectiveKind {
     fn label(self) -> &'static str {
@@ -3011,7 +2957,7 @@ pub fn show(ui: &mut Ui, tab: Tab, stats: &OfflineStats, icons: &mut dyn Icons) 
         Tab::Control => control(ui, stats, icons),
         Tab::Economy => seek = economy(ui, stats, icons),
         Tab::Casts => casts(ui, stats, icons),
-        Tab::Movement => movement(ui, stats, icons),
+        Tab::Movement => seek = movement(ui, stats, icons, None, None),
         Tab::Objectives => seek = objectives(ui, stats, icons),
         Tab::Laning => seek = advanced_ui::laning(ui, stats, icons),
         Tab::Teamfights => seek = advanced_ui::teamfights(ui, stats, icons, None),

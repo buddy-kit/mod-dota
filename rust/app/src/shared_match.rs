@@ -635,11 +635,18 @@ impl Viewer {
             })
             .collect(),
         };
-        let offline = serde_json::from_value::<dota_review::offline_stats::OfflineStats>(
+        let mut offline = serde_json::from_value::<dota_review::offline_stats::OfflineStats>(
             report.timeline["offline_stats"].clone(),
         )
         .ok()
         .filter(|s| s.has_data());
+        if let Some(stats) = &mut offline
+            && let Ok(tracks) = serde_json::from_value::<dota_review::replay_tracks::Tracks>(
+                report.timeline["offline_tracks"].clone(),
+            )
+        {
+            stats.attach_movement_tracks(&tracks);
+        }
         let index = dota_review::report::index(&report);
         let mut viewer = Self {
             report,
@@ -786,6 +793,10 @@ impl Viewer {
                     if let Some(stats) = &self.offline {
                         let tab =
                             dota_review::offline_stats::tabs_with_chat(ui, &self.report.id, false);
+                        if tab == dota_review::offline_stats::Tab::Movement {
+                            let clock = self.cursor.requested_clock.or_else(|| self.report.packet(self.cursor.packet_id).and_then(|p| p.clock));
+                            return dota_review::offline_stats::show_movement_with_map(ui, stats, &mut self.icons, None, clock);
+                        }
                         if tab != dota_review::offline_stats::Tab::Overview {
                             return dota_review::offline_stats::show(
                                 ui,

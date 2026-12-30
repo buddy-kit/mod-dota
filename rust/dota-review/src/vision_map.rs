@@ -2,52 +2,9 @@
 //! projected against the same calibrated terrain rectangle as Overview.
 use super::{VisionActions, Ward, color, player_name};
 use crate::review_map::MapBackground;
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-#[derive(Clone, Copy)]
-struct Bounds {
-    x0: f64,
-    x1: f64,
-    y0: f64,
-    y1: f64,
-}
-
-impl Bounds {
-    fn calibrated(background: Option<&MapBackground>) -> Self {
-        background
-            .map(|b| Self {
-                x0: b.min_x,
-                x1: b.max_x,
-                y0: b.min_y,
-                y1: b.max_y,
-            })
-            .filter(|b| {
-                [b.x0, b.x1, b.y0, b.y1].iter().all(|v| v.is_finite()) && b.x0 < b.x1 && b.y0 < b.y1
-            })
-            .unwrap_or(Self {
-                x0: -10000.,
-                x1: 10000.,
-                y0: -10000.,
-                y1: 10000.,
-            })
-    }
-
-    fn project(self, rect: Rect, x: f64, y: f64) -> Option<Pos2> {
-        if !x.is_finite()
-            || !y.is_finite()
-            || x < self.x0
-            || x > self.x1
-            || y < self.y0
-            || y > self.y1
-        {
-            return None;
-        }
-        Some(pos2(
-            rect.left() + rect.width() * ((x - self.x0) / (self.x1 - self.x0)) as f32,
-            rect.top() + rect.height() * ((self.y1 - y) / (self.y1 - self.y0)) as f32,
-        ))
-    }
-}
+use crate::review_map::WorldBounds as Bounds;
 
 fn matching(data: &VisionActions, team: u8, time: Option<f64>) -> impl Iterator<Item = &Ward> {
     data.wards.iter().filter(move |ward| {

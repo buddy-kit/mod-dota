@@ -847,6 +847,9 @@ pub(crate) fn apply(db: &Connection, detail: &mut MatchDetail) -> Result<()> {
     )?;
     let index: Index = serde_json::from_str(&body)?;
     detail.offline_stats = index.offline_stats.clone();
+    if let Some(stats) = &mut detail.offline_stats {
+        stats.attach_movement_tracks(&index.tracks);
+    }
     detail.offline_chat = index.offline_chat.clone();
     let time = detail
         .requested_clock

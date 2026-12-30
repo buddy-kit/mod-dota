@@ -2,6 +2,10 @@
 //! [match clock, world x, world y, alive (0/1)]. These are historical only.
 use serde_json::{Value, json};
 pub type Tracks = [Vec<[f64; 4]>; 10];
+
+pub fn is_empty(tracks: &Tracks) -> bool {
+    tracks.iter().all(Vec::is_empty)
+}
 pub fn append(tracks: &mut Tracks, clock: f64, raw: &Value) {
     if !clock.is_finite() {
         return;
