@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0-rc2]
 
-Proposed release: 0.2.0-rc1.
+Release candidate for the current host-owned Buddy Social and share interface.
 
 - Remove Dota-owned social identity and friend management. Buddy is the sole authority; the Dota recorder exchanges match telemetry using a disposable host-authorized route. Legacy contact files are ignored, never deleted or imported.
 - Package the authentic Dota artwork from the pinned Buddy SDK.
@@ -18,4 +18,4 @@ Proposed release: 0.2.0-rc1.
 
 - New game capabilities use a minor prerelease bump; native plugin API 1 remains compatible with existing Buddy packages through negotiated optional capabilities.
 
-[Unreleased]: https://github.com/buddy-kit/mod-dota/compare/v0.1.2...HEAD
+[0.2.0-rc2]: https://github.com/buddy-kit/mod-dota/compare/v0.1.2...v0.2.0-rc2
