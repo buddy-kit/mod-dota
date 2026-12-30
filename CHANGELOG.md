@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0] - 2026-12-30
+
+- Stable Buddy-hosted social integration, compact match sharing and deferred full replay transfers.
+- Shared native/web match review with compact tabs, ranked graph tooltips, filterable contribution charts and lane leads.
+- Large right-side maps, all-hero Movement, ward icons, recorded owners and removal evidence, Teamfights and styled chat.
+- Latest-wins replay seek, decoded block caching, cancellable signed report delivery, and background full-transfer size estimates.
+
 ## [0.2.0-rc2]
 
 Release candidate for the current host-owned Buddy Social and share interface.
