@@ -363,7 +363,7 @@ pub(super) fn laning(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Op
         .max(0.);
     let mut at = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(last.min(600.));
     at = at.min(last);
-    ui.horizontal_wrapped(|ui| {
+    crate::review_tabs::row(ui, crate::review_tabs::Level::Filter, |ui| {
         ui.weak("Opening lanes:");
         for m in [2, 4, 6, 8, 10, 15, 20, 25, 30, 40, 50, 60] {
             let t = m as f64 * 60.;
@@ -374,9 +374,9 @@ pub(super) fn laning(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Op
                 ui.separator();
                 ui.weak("Later:");
             }
-            ui.selectable_value(&mut at, t, format!("{m}m"));
+            crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut at, t, format!("{m}m"));
         }
-        ui.selectable_value(&mut at, last, format!("End {}", crate::clock_label(last)));
+        crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut at, last, format!("End {}", crate::clock_label(last)));
     });
     ui.data_mut(|d| d.insert_temp(id, at));
     let sample = s.advanced.at(at)?;

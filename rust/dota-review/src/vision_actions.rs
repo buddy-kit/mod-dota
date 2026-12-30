@@ -64,9 +64,10 @@ pub fn show_with_map(
     crate::offline_stats::bounded_page(ui, "vision-actions-page", |ui| {
         let mode_id = ui.id().with("vision-actions-mode");
         let mut mode = ui.data(|d| d.get_temp::<usize>(mode_id)).unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut mode, 0, "Ward log");
-            ui.selectable_value(&mut mode, 1, "Actions");
+        crate::review_tabs::row(ui, crate::review_tabs::Level::View, |ui| {
+            for (value, label) in [(0, "Ward log"), (1, "Actions")] {
+                crate::review_tabs::select(ui, crate::review_tabs::Level::View, &mut mode, value, label);
+            }
         });
         ui.data_mut(|d| d.insert_temp(mode_id, mode));
         if mode == 0 {
@@ -97,9 +98,9 @@ pub fn show_with_map(
             let mut sort = ui
                 .data(|d| d.get_temp::<(usize, bool)>(sort_id))
                 .unwrap_or((0, true));
-            ui.horizontal(|ui| {
+            crate::review_tabs::row(ui, crate::review_tabs::Level::Filter, |ui| {
                 for (v, label) in [(0, "Both teams"), (2, "Radiant"), (3, "Dire")] {
-                    ui.selectable_value(&mut filter, v, label);
+                    crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut filter, v, label);
                 }
             });
             ui.data_mut(|d| d.insert_temp(filter_id, filter));

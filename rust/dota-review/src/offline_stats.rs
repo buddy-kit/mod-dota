@@ -614,12 +614,14 @@ pub fn tabs_with_chat(ui: &mut Ui, id: impl std::hash::Hash, chat_available: boo
     if !chat_available && tab == Tab::Chat {
         tab = Tab::Overview;
     }
-    ui.horizontal_wrapped(|ui| {
-        for choice in Tab::ALL {
-            ui.selectable_value(&mut tab, choice, tr(ui, choice.label()));
-        }
-        if chat_available {
-            ui.selectable_value(&mut tab, Tab::Chat, tr(ui, "Chat"));
+    crate::review_tabs::row(ui, crate::review_tabs::Level::Section, |ui| {
+        for choice in Tab::ALL.into_iter().chain(chat_available.then_some(Tab::Chat)) {
+            let label = tr(ui, choice.label());
+            let response = crate::review_tabs::select(ui, crate::review_tabs::Level::Section, &mut tab, choice, label);
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(("review-main-tab-test", choice)), response.rect));
+            #[cfg(not(test))]
+            let _ = response;
         }
     });
     ui.data_mut(|d| d.insert_temp(id, tab));
@@ -728,9 +730,15 @@ fn submode(ui: &mut Ui, id: &str, choices: &[&str]) -> usize {
         .data(|d| d.get_temp::<usize>(key))
         .unwrap_or(0)
         .min(choices.len() - 1);
-    ui.horizontal_wrapped(|ui| {
+    // Child views have a quieter rail; an inner chart/table choice is a filter.
+    let level = match id {
+        "economy-chart" | "purchase-mode" | "ability-mode" => crate::review_tabs::Level::Filter,
+        _ => crate::review_tabs::Level::View,
+    };
+    crate::review_tabs::row(ui, level, |ui| {
         for (i, label) in choices.iter().enumerate() {
-            let response = ui.selectable_value(&mut mode, i, tr(ui, label));
+            let label = tr(ui, label);
+            let response = crate::review_tabs::select(ui, level, &mut mode, i, label);
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new(("submode-test", id, i)), response.rect));
@@ -739,6 +747,8 @@ fn submode(ui: &mut Ui, id: &str, choices: &[&str]) -> usize {
         }
     });
     ui.data_mut(|d| d.insert_temp(key, mode));
+    #[cfg(test)]
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(("submode-current-test", id)), mode));
     mode
 }
 fn section(ui: &mut Ui, title: &str, description: &str) {
@@ -2234,7 +2244,7 @@ fn casts(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
             CastKind::Purchases
         }
     });
-    ui.horizontal_wrapped(|ui| {
+    crate::review_tabs::row(ui, crate::review_tabs::Level::View, |ui| {
         for k in [CastKind::Abilities, CastKind::Items, CastKind::Purchases] {
             let total = s
                 .players
@@ -2244,19 +2254,22 @@ fn casts(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
                     count_sum(m).saturating_add(u)
                 })
                 .fold(0, u64::saturating_add);
-            let label = format!(
-                "{} {}",
-                tr(ui, k.label()),
-                if k.known(&s.evidence) {
-                    total.to_string()
-                } else {
-                    "–".into()
-                }
-            );
-            ui.selectable_value(&mut kind, k, label);
+            let label = tr(ui, k.label());
+            let count = if k.known(&s.evidence) {
+                total.to_string()
+            } else {
+                "–".into()
+            };
+            let response = crate::review_tabs::counted(ui, crate::review_tabs::Level::View, &mut kind, k, label, Some(&count));
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(("cast-kind-test", k as usize)), response.rect));
+            #[cfg(not(test))]
+            let _ = response;
         }
     });
     ui.data_mut(|d| d.insert_temp(id, kind));
+    #[cfg(test)]
+    ui.data_mut(|d| d.insert_temp(egui::Id::new("cast-current-test"), kind));
     if kind == CastKind::Purchases && s.advanced.purchases.iter().any(|v| !v.is_empty()) {
         let mode = submode(ui, "purchase-mode", &["Timeline", "Totals", "Skill build"]);
         if mode == 0 {
@@ -3593,6 +3606,97 @@ mod tests {
         assert!(cards[4].top() < cards[0].top());
         assert!(cards[9].bottom() <= cards[0].top());
     }
+    #[test]
+    fn review_navigation_is_responsive_and_keeps_counted_subviews_interactive() {
+        // Drive the public rendering entry points with deliberately synthetic data.
+        let mut s = stats();
+        s.evidence.ability_casts = true;
+        s.evidence.item_uses = true;
+        s.evidence.purchases = true;
+        for player in &mut s.players {
+            player.ability_casts.clear();
+            player.item_uses.clear();
+            player.purchases.clear();
+            player.unnamed_ability_casts = 0;
+            player.unnamed_item_uses = 0;
+            player.unnamed_purchases = 0;
+        }
+        s.players[0].ability_casts.insert("sniper_assassinate".into(), 2117);
+        s.players[0].item_uses.insert("item_blink".into(), 416);
+        s.players[0].purchases.insert("item_tango".into(), 284);
+        s.advanced.upgrades[0].push(crate::advanced_stats::TimedIcon {
+            clock: 12., name: "sniper_assassinate".into(), level: Some(1),
+        });
+        s.advanced.purchases[0].push(crate::advanced_stats::TimedIcon {
+            clock: 20., name: "item_blink".into(), level: None,
+        });
+        fn append_text(shape: &egui::epaint::Shape, text: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(t) => { text.push_str(t.galley.text()); text.push('\n'); }
+                egui::epaint::Shape::Vec(shapes) => for shape in shapes { append_text(shape, text); },
+                _ => {}
+            }
+        }
+        for width in [600., 1180.] {
+            let ctx = egui::Context::default();
+            ctx.style_mut(theme::theme);
+            let mut fonts = egui::FontDefinitions::default();
+            theme::add_display_font(&mut fonts);
+            crate::phosphor::install(&mut fonts);
+            ctx.set_fonts(fonts);
+            let mut icons = NoIcons;
+            let selected = egui::Id::new("review-tab-selected-test");
+            let mut render = |events, chat_available| {
+                ctx.run(input(width, 650., events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let tab = tabs_with_chat(ui, "synthetic-match", chat_available);
+                        ui.data_mut(|d| d.insert_temp(selected, tab));
+                        show(ui, tab, &s, &mut icons);
+                    });
+                })
+            };
+            let _ = render(vec![], true);
+            let _ = render(vec![], true);
+            let rect = |key| ctx.data(|d| d.get_temp::<egui::Rect>(key)).expect("rendered tab");
+            let main = |tab| rect(egui::Id::new(("review-main-tab-test", tab)));
+            let main_rects: Vec<_> = Tab::ALL.into_iter().chain(Some(Tab::Chat)).map(main).collect();
+            for r in &main_rects { assert!(r.left() >= 0. && r.right() <= width + 1., "clipped tab: {r:?}"); }
+            for (i, a) in main_rects.iter().enumerate() {
+                assert!(main_rects.iter().skip(i+1).all(|b| !a.intersects(*b)), "overlap: {main_rects:?}");
+            }
+            let events = |r: egui::Rect, pressed| vec![egui::Event::PointerMoved(r.center()), egui::Event::PointerButton {
+                pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }];
+            let tab = main(Tab::Casts);
+            let _ = render(events(tab, true), true);
+            let _ = render(events(tab, false), true);
+            let output = render(vec![], true);
+            assert_eq!(ctx.data(|d| d.get_temp::<Tab>(selected)), Some(Tab::Casts));
+            let mut text = String::new();
+            for shape in &output.shapes { append_text(&shape.shape, &mut text); }
+            for count in ["2117", "416", "284"] { assert!(text.contains(count), "missing count {count}: {text}"); }
+            let kind_rect = |kind: CastKind| rect(egui::Id::new(("cast-kind-test", kind as usize)));
+            let item = kind_rect(CastKind::Items);
+            let _ = render(events(item, true), true);
+            let _ = render(events(item, false), true);
+            assert_eq!(ctx.data(|d| d.get_temp::<CastKind>(egui::Id::new("cast-current-test"))), Some(CastKind::Items));
+            let ability = kind_rect(CastKind::Abilities);
+            let _ = render(events(ability, true), true);
+            let _ = render(events(ability, false), true);
+            let _ = render(vec![], true);
+            let build = rect(egui::Id::new(("submode-test", "ability-mode", 1usize)));
+            let _ = render(events(build, true), true);
+            let _ = render(events(build, false), true);
+            assert_eq!(ctx.data(|d| d.get_temp::<usize>(egui::Id::new(("submode-current-test", "ability-mode")))), Some(1));
+            let chat = main(Tab::Chat);
+            let _ = render(events(chat, true), true);
+            let _ = render(events(chat, false), true);
+            assert_eq!(ctx.data(|d| d.get_temp::<Tab>(selected)), Some(Tab::Chat));
+            let _ = render(vec![], false);
+            assert_eq!(ctx.data(|d| d.get_temp::<Tab>(selected)), Some(Tab::Overview));
+        }
+    }
+
     #[test]
     fn compact_tabs_measure_in_standard_viewport() {
         let mut s = stats();
