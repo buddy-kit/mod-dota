@@ -1164,6 +1164,253 @@ pub(super) fn objective_damage(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Ic
         );
     });
 }
+#[derive(Clone, Copy, Debug)]
+struct FightMarker {
+    slot: usize,
+    anchor: egui::Pos2,
+    card: egui::Rect,
+}
+
+fn fight_markers(
+    map: egui::Rect,
+    positions: &[Option<[f64; 2]>; 10],
+    bounds: (f64, f64, f64, f64),
+) -> Vec<FightMarker> {
+    let (min_x, max_x, min_y, max_y) = bounds;
+    if ![min_x, max_x, min_y, max_y].iter().all(|n| n.is_finite())
+        || min_x >= max_x
+        || min_y >= max_y
+        || map.width().min(map.height()) < 24.
+    {
+        return Vec::new();
+    }
+    let anchors: Vec<_> = positions
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, xy)| {
+            let [x, y] = (*xy)?;
+            if !x.is_finite()
+                || !y.is_finite()
+                || !(min_x..=max_x).contains(&x)
+                || !(min_y..=max_y).contains(&y)
+            {
+                return None;
+            }
+            let p = pos2(
+                map.left() + map.width() * ((x - min_x) / (max_x - min_x)) as f32,
+                map.bottom() - map.height() * ((y - min_y) / (max_y - min_y)) as f32,
+            );
+            Some((slot, p))
+        })
+        .collect();
+    // Portrait cards are intentionally small, rectangular and independent of
+    // the map's world scale. A collision only displaces the card, never the
+    // recorded anchor; leaders connect displaced cards to their exact points.
+    let w = (map.width() * 0.075).clamp(13., 28.);
+    let size = vec2(w, w * 0.65);
+    let step = size + vec2(5., 5.);
+    let safe = map.shrink(3.);
+    let card_at = |center: egui::Pos2| egui::Rect::from_center_size(center, size);
+    let mut placed: Vec<FightMarker> = Vec::new();
+    for &(slot, anchor) in &anchors {
+        let free = |rect: egui::Rect, centered: bool| {
+            safe.contains_rect(rect)
+                && placed.iter().all(|m| !m.card.expand(2.).intersects(rect))
+                && anchors
+                    .iter()
+                    .all(|(other, p)| centered && *other == slot || !rect.expand(3.).contains(*p))
+        };
+        let centered = card_at(anchor);
+        let card = if free(centered, true) {
+            Some(centered)
+        } else {
+            // Deterministic near-anchor screen-space search. Every candidate
+            // avoids other cards and all true anchor dots, including its own.
+            let mut candidates = Vec::new();
+            for ring in 1i32..=10 {
+                for dy in -ring..=ring {
+                    for dx in -ring..=ring {
+                        if dx.abs().max(dy.abs()) != ring {
+                            continue;
+                        }
+                        let center = anchor + vec2(dx as f32 * step.x, dy as f32 * step.y);
+                        let center = pos2(
+                            center
+                                .x
+                                .clamp(safe.left() + size.x / 2., safe.right() - size.x / 2.),
+                            center
+                                .y
+                                .clamp(safe.top() + size.y / 2., safe.bottom() - size.y / 2.),
+                        );
+                        candidates.push(card_at(center));
+                    }
+                }
+                if candidates.iter().any(|r| free(*r, false)) {
+                    break;
+                }
+            }
+            candidates
+                .into_iter()
+                .filter(|r| free(*r, false))
+                .min_by(|a, b| {
+                    a.center()
+                        .distance_sq(anchor)
+                        .total_cmp(&b.center().distance_sq(anchor))
+                })
+                .or_else(|| {
+                    // A compact edge/corner cluster may require an absolute
+                    // grid fallback instead of a ring around its anchor.
+                    let cols = (safe.width() / step.x).floor() as usize + 1;
+                    let rows = (safe.height() / step.y).floor() as usize + 1;
+                    (0..rows)
+                        .flat_map(|y| (0..cols).map(move |x| (x, y)))
+                        .map(|(x, y)| {
+                            card_at(
+                                safe.min + size * 0.5 + vec2(x as f32 * step.x, y as f32 * step.y),
+                            )
+                        })
+                        .filter(|r| free(*r, false))
+                        .min_by(|a, b| {
+                            a.center()
+                                .distance_sq(anchor)
+                                .total_cmp(&b.center().distance_sq(anchor))
+                        })
+                })
+        };
+        if let Some(card) = card {
+            placed.push(FightMarker { slot, anchor, card });
+        }
+    }
+    placed
+}
+
+fn fight_map(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    f: &crate::advanced_stats::Fight,
+    icons: &mut dyn Icons,
+    background: Option<&crate::review_map::MapBackground>,
+    side: f32,
+    selected_slot: &mut Option<usize>,
+) -> Option<f64> {
+    ui.label(RichText::new(tr(ui, "Fight positions")).strong());
+    let (r, _) = ui.allocate_exact_size(vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(r);
+    painter.rect_filled(r, 3., theme::INK);
+    let bounds = background
+        .map(|b| (b.min_x, b.max_x, b.min_y, b.max_y))
+        .unwrap_or((-10000., 10000., -10000., 10000.));
+    if let Some(bg) = background {
+        painter.image(
+            bg.texture,
+            r,
+            egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            Color32::WHITE.gamma_multiply(0.82),
+        );
+    }
+    let markers = fight_markers(r, &f.positions, bounds);
+    for m in &markers {
+        if m.card.center().distance_sq(m.anchor) > 1. {
+            let color = team_color(m.slot);
+            painter.line_segment([m.anchor, m.card.center()], Stroke::new(1.0_f32, color));
+            painter.circle_filled(m.anchor, 3.6, Color32::BLACK);
+            painter.circle_filled(m.anchor, 2.1, color);
+        }
+    }
+    let mut seek = None;
+    for m in &markers {
+        let slot = m.slot;
+        let color = team_color(slot);
+        let hero = s.players[slot].hero.as_deref();
+        let name = hero
+            .map(human_name)
+            .unwrap_or_else(|| format!("#{}", slot + 1));
+        let [x, y] = f.positions[slot].expect("marker has recorded position");
+        let response = ui.interact(
+            m.card,
+            ui.id().with(("fight-marker", slot)),
+            egui::Sense::click(),
+        );
+        let deaths = f.deaths[slot];
+        let tooltip = format!(
+            "{name} · {}
+{}: {x:.0}, {y:.0}
+{}: {deaths}
+{}",
+            tr(ui, if slot < 5 { "Radiant" } else { "Dire" }),
+            tr(ui, "Recorded position"),
+            tr(ui, "Deaths"),
+            tr(ui, "Seek fight start")
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tooltip);
+        if response.clicked() {
+            *selected_slot = Some(slot);
+            // Fight records store positions, not a per-marker clock. The
+            // only honest seek target here is the selected interval start.
+            seek = Some(f.start);
+        }
+        let selected = *selected_slot == Some(slot);
+        painter.rect_filled(m.card, 3., Color32::from_rgb(29, 24, 24));
+        if let Some(t) = hero.and_then(|h| icons.get(ui.ctx(), "heroes", h)) {
+            crate::icons::paint_fitted(&painter, m.card.shrink(1.5), &t, Color32::WHITE);
+        } else {
+            let short = name.chars().take(3).collect::<String>();
+            painter.text(
+                m.card.center(),
+                Align2::CENTER_CENTER,
+                short,
+                egui::FontId::proportional(9.),
+                theme::PAPER,
+            );
+        }
+        painter.rect_stroke(
+            m.card,
+            3.,
+            Stroke::new(
+                if selected || response.hovered() {
+                    1.8_f32
+                } else {
+                    1.2_f32
+                },
+                if selected { theme::GOLD } else { color },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if deaths > 0 {
+            // Small death badge, not an incorrectly attributed death position:
+            // the stored coordinate may be the start-of-fight fallback.
+            let c = m.card.right_top() + vec2(-3., 3.);
+            painter.circle_filled(c, 3.5, Color32::from_rgb(70, 25, 25));
+            painter.line_segment(
+                [c + vec2(-1.5, -1.5), c + vec2(1.5, 1.5)],
+                Stroke::new(1.0_f32, Color32::WHITE),
+            );
+            painter.line_segment(
+                [c + vec2(1.5, -1.5), c + vec2(-1.5, 1.5)],
+                Stroke::new(1.0_f32, Color32::WHITE),
+            );
+        }
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(("teamfight-marker-test", slot)),
+                (m.anchor, m.card),
+            )
+        });
+    }
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("teamfight-map-test"), r));
+    if background.is_none() {
+        ui.small(tr(ui, "Coordinates only"));
+    } else if let Some(bg) = background.filter(|b| b.approximate) {
+        ui.small(&bg.label);
+    }
+    seek
+}
 pub(super) fn teamfights(
     ui: &mut Ui,
     s: &OfflineStats,
@@ -1237,6 +1484,10 @@ pub(super) fn teamfights(
                         egui::FontId::monospace(11.),
                         theme::PAPER,
                     );
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new(("teamfight-picker-test", j)), response.rect)
+                    });
                     let response = response.on_hover_text(format!(
                         "{} – {} · Radiant {radiant} kills / Dire {dire} kills",
                         crate::clock_label(f.start),
@@ -1251,6 +1502,8 @@ pub(super) fn teamfights(
         });
     ui.data_mut(|d| d.insert_temp(id, i));
     let f = &fights[i];
+    let marker_id = ui.id().with(("fight-selected-marker", i));
+    let mut selected_slot = ui.data(|d| d.get_temp::<usize>(marker_id));
     ui.horizontal(|ui| {
         ui.label(format!(
             "{} – {}",
@@ -1264,6 +1517,7 @@ pub(super) fn teamfights(
         ui.colored_label(RADIANT, format!("Radiant {} kills", dead[1]));
         ui.colored_label(DIRE, format!("Dire {} kills", dead[0]));
     });
+    let selected_before = selected_slot;
     let table = |ui: &mut Ui, icons: &mut dyn Icons| {
         stats_surface().inner_margin(5.).show(ui, |ui| {
             data_table(
@@ -1280,7 +1534,7 @@ pub(super) fn teamfights(
                     "Items",
                 ],
                 &[1.7, 0.65, 0.9, 0.85, 1., 0.9, 2.4, 2.4],
-                790.,
+                710.,
                 10,
                 TableSort::new(2, true),
                 |i, c| match c {
@@ -1294,7 +1548,20 @@ pub(super) fn teamfights(
                     _ => sort_number(Some(count_sum(&f.items[i]) as f64)),
                 },
                 |ui, i, c| match c {
-                    0 => hero_cell(ui, i, &s.players[i], icons),
+                    0 => {
+                        let card = ui
+                            .scope(|ui| hero_cell(ui, i, &s.players[i], icons))
+                            .response
+                            .rect;
+                        if selected_before == Some(i) {
+                            ui.painter().rect_stroke(
+                                card,
+                                3.,
+                                Stroke::new(1.3_f32, theme::GOLD),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
                     1 => {
                         ui.monospace(f.deaths[i].to_string());
                     }
@@ -1324,80 +1591,85 @@ pub(super) fn teamfights(
             );
         });
     };
-    if ui.available_width() >= 1060. && f.positions.iter().any(Option::is_some) {
-        let side = (page_height(ui) - 110.).clamp(145., 230.);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(side, side + 20.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.label(RichText::new("Fight positions").strong());
-                    let (r, _) = ui.allocate_exact_size(vec2(side, side), egui::Sense::hover());
-                    let painter = ui.painter_at(r);
-                    painter.rect_filled(r, 3., theme::INK);
-                    let bounds = background
-                        .map(|b| (b.min_x, b.max_x, b.min_y, b.max_y))
-                        .unwrap_or((-10000., 10000., -10000., 10000.));
-                    if let Some(bg) = background {
-                        painter.image(
-                            bg.texture,
-                            r,
-                            egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-                            Color32::WHITE.gamma_multiply(0.75),
-                        );
-                    }
-                    for i in 0..10 {
-                        if let Some([x, y]) = f.positions[i] {
-                            let p = pos2(
-                                r.left()
-                                    + r.width() * ((x - bounds.0) / (bounds.1 - bounds.0)) as f32,
-                                r.bottom()
-                                    - r.height() * ((y - bounds.2) / (bounds.3 - bounds.2)) as f32,
-                            );
-                            if !r.contains(p) {
-                                continue;
-                            }
-                            let marker = egui::Rect::from_center_size(p, vec2(20., 20.));
-                            painter.circle_filled(p, 12., team_color(i));
-                            if let Some(t) = s.players[i]
-                                .hero
-                                .as_deref()
-                                .and_then(|h| icons.get(ui.ctx(), "heroes", h))
-                            {
-                                crate::icons::paint_fitted(&painter, marker, &t, Color32::WHITE);
-                            }
-                            if f.deaths[i] > 0 {
-                                painter.circle_stroke(p, 13., Stroke::new(2.0_f32, DIRE));
-                            }
-                            ui.interact(
-                                marker,
-                                ui.id().with(("fight-marker", i)),
-                                egui::Sense::hover(),
-                            )
-                            .on_hover_text(format!(
-                                "{} · {}",
-                                s.players[i]
-                                    .hero
-                                    .as_deref()
-                                    .map(human_name)
-                                    .unwrap_or_default(),
-                                if f.deaths[i] > 0 {
-                                    "Death location"
-                                } else {
-                                    "Fight start"
-                                }
-                            ));
-                        }
-                    }
-                    if background.is_none() {
-                        ui.small("Coordinates only");
-                    }
-                },
-            );
-            ui.vertical(|ui| table(ui, icons));
-        });
+    let width = ui.available_width().max(1.);
+    let height = ui.available_height().max(60.);
+    let has_positions = f.positions.iter().any(Option::is_some);
+    if has_positions && width >= 920. && height >= 150. {
+        // The map always owns the right-hand column on desktop and consumes
+        // as much of the available height as a square can use. The stats pane
+        // scrolls independently and never pushes the map out of the viewport.
+        let gap = 8.;
+        let side = (height - 39.).min(width * 0.44).min(520.).max(110.);
+        let left_width = (width - side - gap).max(1.);
+        let (area, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+        let left = egui::Rect::from_min_size(area.min, vec2(left_width, height));
+        let right =
+            egui::Rect::from_min_size(pos2(left.right() + gap, area.top()), vec2(side, height));
+        let mut left_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("fight-table-pane")
+                .max_rect(left)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        left_ui.set_clip_rect(left.intersect(ui.clip_rect()));
+        left_ui.set_width(left_width);
+        egui::ScrollArea::vertical()
+            .id_salt("fight-table-scroll")
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(&mut left_ui, |ui| table(ui, icons));
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("teamfight-table-test"), left));
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("fight-map-pane")
+                .max_rect(right)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        right_ui.set_clip_rect(right.intersect(ui.clip_rect()));
+        right_ui.set_width(side);
+        seek = fight_map(
+            &mut right_ui,
+            s,
+            f,
+            icons,
+            background,
+            side,
+            &mut selected_slot,
+        )
+        .or(seek);
     } else {
-        table(ui, icons);
+        // On narrow/short windows keep the map accessible above the full
+        // stats table in one scrollable content area rather than hiding it.
+        egui::ScrollArea::vertical()
+            .id_salt("fight-stacked-content")
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if has_positions {
+                    let side = ui.available_width().min(420.).max(24.);
+                    seek =
+                        fight_map(ui, s, f, icons, background, side, &mut selected_slot).or(seek);
+                }
+                let table_top = ui.cursor().top();
+                table(ui, icons);
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("teamfight-table-test"),
+                        egui::Rect::from_min_max(
+                            pos2(ui.min_rect().left(), table_top),
+                            ui.min_rect().max,
+                        ),
+                    )
+                });
+                #[cfg(not(test))]
+                let _ = table_top;
+            });
+    }
+    if let Some(slot) = selected_slot {
+        ui.data_mut(|d| d.insert_temp(marker_id, slot));
     }
     seek
 }
@@ -1516,4 +1788,196 @@ pub(super) fn advancement(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) 
         }
     });
     seek
+}
+
+#[cfg(test)]
+mod fight_renderer_tests {
+    use super::*;
+    use crate::advanced_stats::Fight;
+
+    #[test]
+    fn overlapping_fight_cards_keep_exact_anchors_and_do_not_cover_each_other() {
+        for side in [140., 320., 520.] {
+            let map = egui::Rect::from_min_size(pos2(10., 20.), vec2(side, side));
+            for point in [[0., 0.], [-10000., 10000.], [10000., -10000.]] {
+                let positions = [Some(point); 10];
+                let cards = fight_markers(map, &positions, (-10000., 10000., -10000., 10000.));
+                assert_eq!(cards.len(), 10, "map side {side}, coords {point:?}");
+                let anchor = pos2(
+                    map.left() + side * ((point[0] + 10000.) / 20000.) as f32,
+                    map.bottom() - side * ((point[1] + 10000.) / 20000.) as f32,
+                );
+                for (i, m) in cards.iter().enumerate() {
+                    assert_eq!(m.slot, i);
+                    assert_eq!(m.anchor, anchor);
+                    assert!(map.contains_rect(m.card));
+                    assert!(
+                        !m.card.expand(3.).contains(anchor),
+                        "cluster cards must not conceal the shared point"
+                    );
+                    for other in &cards[..i] {
+                        assert!(!m.card.expand(1.).intersects(other.card));
+                    }
+                }
+            }
+        }
+        let map = egui::Rect::from_min_size(pos2(0., 0.), vec2(400., 400.));
+        let mut positions = [None; 10];
+        positions[0] = Some([1234., -5678.]);
+        positions[1] = Some([f64::NAN, 0.]);
+        positions[2] = Some([20000., 0.]);
+        let cards = fight_markers(map, &positions, (-10000., 10000., -10000., 10000.));
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].slot, 0);
+        assert_eq!(cards[0].anchor, cards[0].card.center());
+    }
+
+    struct FixtureIcon(egui::TextureHandle);
+    impl Icons for FixtureIcon {
+        fn get(&mut self, _: &egui::Context, _: &str, _: &str) -> Option<egui::TextureHandle> {
+            Some(self.0.clone())
+        }
+    }
+    fn fixture() -> OfflineStats {
+        let mut s = OfflineStats::default();
+        for (i, p) in s.players.iter_mut().enumerate() {
+            p.hero = Some(
+                if i < 5 {
+                    "npc_dota_hero_axe"
+                } else {
+                    "npc_dota_hero_sniper"
+                }
+                .into(),
+            );
+        }
+        let mut fight = Fight {
+            start: 80.,
+            end: 110.,
+            positions: [Some([0., 0.]); 10],
+            ..Default::default()
+        };
+        fight.deaths[0] = 1;
+        fight.deaths[5] = 1;
+        s.advanced.fights.push(fight.clone());
+        fight.start = 120.;
+        fight.end = 142.;
+        s.advanced.fights.push(fight);
+        s
+    }
+    fn input(width: f32, height: f32, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(width, height))),
+            events,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn teamfight_renderer_map_right_on_desktop_and_visible_on_narrow_with_seek() {
+        let stats = fixture();
+        for (width, height) in [(1400., 720.), (390., 640.)] {
+            let ctx = egui::Context::default();
+            let portrait = ctx.load_texture(
+                "synthetic hero",
+                egui::ColorImage::filled([48, 24], theme::GOLD),
+                Default::default(),
+            );
+            let portrait_id = portrait.id();
+            let mut icons = FixtureIcon(portrait);
+            let background_texture = ctx.load_texture(
+                "synthetic map",
+                egui::ColorImage::filled([64, 64], theme::MINT),
+                Default::default(),
+            );
+            let background = crate::review_map::MapBackground {
+                texture: background_texture.id(),
+                min_x: -10000.,
+                max_x: 10000.,
+                min_y: -10000.,
+                max_y: 10000.,
+                label: "Synthetic reference".into(),
+                approximate: false,
+            };
+            let mut render = |events| {
+                let mut seek = None;
+                let out = ctx.run(input(width, height, events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        seek = crate::offline_stats::show_teamfights_with_map(
+                            ui,
+                            &stats,
+                            &mut icons,
+                            Some(&background),
+                        );
+                    });
+                });
+                (out, seek)
+            };
+            let _ = render(vec![]);
+            let (out, _) = render(vec![]);
+            let map = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("teamfight-map-test")))
+                .expect("map rendered");
+            let table = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("teamfight-table-test")))
+                .expect("stats rendered");
+            if width > 900. {
+                assert!(map.width() > 350., "desktop map should be large: {map:?}");
+                assert!(
+                    table.right() <= map.left(),
+                    "stats left, map right: {table:?}, {map:?}"
+                );
+            } else {
+                assert!(map.width() > 250.);
+                assert!(
+                    map.bottom() <= table.top(),
+                    "stacked map must remain visible above stats"
+                );
+            }
+            assert!(map.right() <= width && map.bottom() <= height);
+            let markers: Vec<_> = (0..10)
+                .map(|slot| {
+                    ctx.data(|d| {
+                        d.get_temp::<(egui::Pos2, egui::Rect)>(egui::Id::new((
+                            "teamfight-marker-test",
+                            slot,
+                        )))
+                    })
+                    .expect("every marker is rendered")
+                })
+                .collect();
+            for (anchor, card) in &markers {
+                assert_eq!(*anchor, map.center());
+                assert!(map.contains_rect(*card));
+                let expected_art = crate::icons::fitted_rect(card.shrink(1.5), vec2(48., 24.));
+                assert!((expected_art.width() / expected_art.height() - 2.).abs() < 0.01);
+                assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Mesh(mesh) if mesh.texture_id==portrait_id && mesh.calc_bounds()==expected_art)),"portrait artwork stays inside a real render card");
+            }
+            let pos = markers[5].1.center();
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+            let (_, seek) = render(vec![press(pos, false)]);
+            assert_eq!(
+                seek,
+                Some(80.),
+                "clicking a displaced marker seeks the recorded interval"
+            );
+            let pos = ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new(("teamfight-picker-test", 1usize)))
+                })
+                .unwrap()
+                .center();
+            let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+            let (_, seek) = render(vec![press(pos, false)]);
+            assert_eq!(
+                seek,
+                Some(120.),
+                "existing fight picker remains interactive"
+            );
+        }
+    }
 }
