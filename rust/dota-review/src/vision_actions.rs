@@ -31,7 +31,120 @@ pub struct Ward {
     pub removed: Option<f64>,
     #[serde(default)]
     pub killer: Option<String>,
+    #[serde(default, skip_serializing_if = "WardEndReason::is_unknown")]
+    pub end_reason: WardEndReason,
+    /// A combat-log actor that was not an unambiguous real hero (for
+    /// example a summoned unit or illusion). Never used as a hero portrait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_actor: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WardEndReason {
+    #[default]
+    Unknown,
+    Destroyed,
+    Expired,
+}
+impl WardEndReason {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+}
+
+/// Raw combat-log evidence joined with a real ward life-state transition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WardDeathEvent {
+    pub sentry: bool,
+    pub team: Option<u8>,
+    pub clock: f64,
+    pub position: Option<[f64; 2]>,
+    pub attacker: Option<String>,
+    pub attacker_illusion: bool,
+}
+
+/// Death entries often omit coordinates. Require a recorded life-state
+/// transition, matching type and either target team or coordinates, and an
+/// exclusive match on both sides. Never attribute via delayed entity deletion.
+pub fn apply_ward_death_evidence(
+    wards: &mut [Ward],
+    observed_deaths: &[(usize, f64)],
+    events: &[WardDeathEvent],
+) {
+    let mut unique_events = Vec::new();
+    for event in events {
+        if event.clock.is_finite() && !unique_events.contains(&event) {
+            unique_events.push(event);
+        }
+    }
+    let candidates: Vec<Vec<usize>> = unique_events
+        .iter()
+        .map(|e| {
+            observed_deaths
+                .iter()
+                .filter_map(|&(i, t)| {
+                    let w = wards.get(i)?;
+                    if w.sentry != e.sentry
+                        || (t - e.clock).abs() > 0.2
+                        || w.placed > t
+                        || e.team.is_some_and(|team| team != w.team)
+                        || (e.team.is_none() && e.position.is_none())
+                        || e.position.is_some_and(|[x, y]| {
+                            !x.is_finite() || !y.is_finite() || (w.x - x).hypot(w.y - y) > 120.
+                        })
+                    {
+                        return None;
+                    }
+                    Some(i)
+                })
+                .collect()
+        })
+        .collect();
+    for (event, candidates_for_event) in unique_events.into_iter().zip(&candidates) {
+        let [i] = candidates_for_event.as_slice() else {
+            continue;
+        };
+        if candidates.iter().filter(|c| c.contains(i)).count() != 1 {
+            continue;
+        }
+        let w = &mut wards[*i];
+        let Some(actor) = event
+            .attacker
+            .as_deref()
+            .filter(|name| !name.is_empty() && name.len() <= 96)
+        else {
+            continue;
+        };
+        let self_ward = if w.sentry {
+            "npc_dota_sentry_wards"
+        } else {
+            "npc_dota_observer_wards"
+        };
+        if actor == self_ward {
+            // Real log reports the ward itself as attacker upon expiry.
+            // Corroborate with its observed nominal lifetime (360/420s).
+            let lifetime = if w.sentry { 420. } else { 360. };
+            if w.removed
+                .is_some_and(|r| (r - w.placed - lifetime).abs() <= 1.)
+            {
+                w.end_reason = WardEndReason::Expired;
+            }
+        } else {
+            w.end_reason = WardEndReason::Destroyed;
+            if let Some(hero) = crate::hero_identity::hero(actor) {
+                if event.attacker_illusion {
+                    w.removal_actor = Some(format!("{} (illusion)", crate::hero_title(hero)));
+                } else {
+                    w.killer = Some(hero.to_owned());
+                }
+            } else if actor.starts_with("npc_dota_") {
+                w.removal_actor = Some(actor.to_owned());
+            }
+        }
+    }
+}
+
 impl Ward {
     pub fn active_at(&self, clock: f64) -> bool {
         clock.is_finite()
@@ -560,6 +673,8 @@ mod tests {
             placed,
             removed,
             killer: None,
+            end_reason: Default::default(),
+            removal_actor: None,
         };
         VisionActions {
             duration: 180.,
@@ -671,6 +786,90 @@ mod tests {
     }
 
     #[test]
+    fn mutually_unique_life_state_joins_coordinate_less_kills_and_self_expiry() {
+        let make = |sentry, team, placed, removed| Ward {
+            sentry,
+            team,
+            owner: None,
+            x: 0.,
+            y: 0.,
+            placed,
+            removed: Some(removed),
+            killer: None,
+            end_reason: Default::default(),
+            removal_actor: None,
+        };
+        let mut wards = vec![
+            make(false, 2, 10., 50.),
+            make(true, 3, 10., 430.),
+            make(false, 3, 10., 50.),
+            make(false, 2, 10., 80.),
+            make(false, 2, 11., 80.),
+        ];
+        let life = [(0, 50.), (1, 430.), (2, 50.), (3, 80.), (4, 80.)];
+        let event = |sentry, team, clock, attacker: &str| WardDeathEvent {
+            sentry,
+            team: Some(team),
+            clock,
+            position: None,
+            attacker: Some(attacker.into()),
+            attacker_illusion: false,
+        };
+        let logs = vec![
+            event(false, 2, 50., "npc_dota_hero_axe"),
+            event(true, 3, 430., "npc_dota_sentry_wards"),
+            event(false, 3, 50., "npc_dota_shadow_shaman_ward_1"),
+            event(false, 2, 80., "npc_dota_hero_sniper"),
+        ];
+        apply_ward_death_evidence(&mut wards, &life, &logs);
+        assert_eq!(wards[0].killer.as_deref(), Some("axe"));
+        assert_eq!(wards[0].end_reason, WardEndReason::Destroyed);
+        assert_eq!(wards[1].end_reason, WardEndReason::Expired);
+        assert_eq!(wards[1].killer, None);
+        assert_eq!(wards[2].end_reason, WardEndReason::Destroyed);
+        assert_eq!(
+            wards[2].removal_actor.as_deref(),
+            Some("npc_dota_shadow_shaman_ward_1")
+        );
+        assert_eq!(
+            (wards[3].end_reason, wards[4].end_reason),
+            (WardEndReason::Unknown, WardEndReason::Unknown)
+        );
+    }
+    #[test]
+    fn deletion_alone_conflicting_events_or_missing_target_identity_never_invent_a_killer() {
+        let mut wards = vec![Ward {
+            sentry: false,
+            team: 2,
+            owner: None,
+            x: 0.,
+            y: 0.,
+            placed: 0.,
+            removed: Some(360.),
+            killer: None,
+            end_reason: Default::default(),
+            removal_actor: None,
+        }];
+        let mut event = WardDeathEvent {
+            sentry: false,
+            team: Some(2),
+            clock: 360.,
+            position: None,
+            attacker: Some("npc_dota_hero_axe".into()),
+            attacker_illusion: false,
+        };
+        apply_ward_death_evidence(&mut wards, &[], &[event.clone()]);
+        assert_eq!(wards[0].end_reason, WardEndReason::Unknown);
+        let mut conflict = event.clone();
+        conflict.attacker = Some("npc_dota_hero_sniper".into());
+        apply_ward_death_evidence(&mut wards, &[(0, 360.)], &[event.clone(), conflict]);
+        assert_eq!(wards[0].end_reason, WardEndReason::Unknown);
+        event.team = None;
+        apply_ward_death_evidence(&mut wards, &[(0, 360.)], &[event]);
+        assert_eq!(wards[0].end_reason, WardEndReason::Unknown);
+    }
+
+    #[test]
     fn ward_visible_only_at_recorded_lifetime() {
         let w = Ward {
             sentry: false,
@@ -681,6 +880,8 @@ mod tests {
             placed: -25.,
             removed: Some(80.),
             killer: None,
+            end_reason: Default::default(),
+            removal_actor: None,
         };
         assert!(!w.active_at(-26.));
         assert!(w.active_at(-25.));
