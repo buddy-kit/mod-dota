@@ -1,6 +1,6 @@
 //! Persistent Vision map. Locations are the recorded ward world coordinates,
 //! projected against the same calibrated terrain rectangle as Overview.
-use super::{VisionActions, Ward, color, player_name};
+use super::{VisionActions, Ward, WardEndReason, color};
 use crate::review_map::MapBackground;
 use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 
@@ -25,6 +25,8 @@ enum Marker<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cause<'a> {
     Hero(&'a str),
+    Expired,
+    Destroyed,
     LifetimeConsistent,
     Unknown,
 }
@@ -48,6 +50,10 @@ fn classify(ward: &Ward, time: Option<f64>, known_rules: bool) -> Option<Marker<
     };
     let cause = if let Some(hero) = ward.killer.as_deref().and_then(crate::hero_identity::hero) {
         Cause::Hero(hero)
+    } else if ward.end_reason == WardEndReason::Expired {
+        Cause::Expired
+    } else if ward.end_reason == WardEndReason::Destroyed {
+        Cause::Destroyed
     } else if known_rules && ward.killer.is_none() && (removed - ward.placed - lifetime).abs() <= 1.
     {
         // Deletion alone never proves expiry; exact observed nominal lifetime
@@ -96,46 +102,132 @@ fn draw_halo(painter: &egui::Painter, ward: &Ward, at: egui::Pos2, scale: f32) {
     }
 }
 
-fn paint_ward(
-    painter: &egui::Painter,
-    ward: &Ward,
-    at: egui::Pos2,
-    radius: f32,
-    c: Color32,
-    ghost: bool,
-) {
-    let fill = if ghost {
-        Color32::from_black_alpha(140)
-    } else {
-        c
-    };
-    let outline = Stroke::new(1.4_f32, if ghost { c } else { Color32::from_gray(15) });
+fn item_rect(at: egui::Pos2, radius: f32) -> Rect {
+    let width = (radius * 3.8).clamp(16., 29.);
+    Rect::from_center_size(at, vec2(width, width * 0.72))
+}
+
+fn item_key(ward: &Ward) -> &'static str {
     if ward.sentry {
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                at - vec2(0., radius),
-                at + vec2(radius, 0.),
-                at + vec2(0., radius),
-                at - vec2(radius, 0.),
-            ],
-            fill,
-            outline,
-        ));
+        "ward_sentry"
     } else {
-        painter.circle(at, radius, fill, outline);
-        if !ghost {
-            painter.circle_filled(at, (radius * 0.3).max(1.), Color32::from_gray(24));
-        }
+        "ward_observer"
     }
 }
 
+fn recorded_placer<'a>(data: &'a VisionActions, ward: &Ward) -> Option<&'a str> {
+    let player = data.players.get(&ward.owner?)?;
+    if player.team.is_some_and(|team| team != ward.team) {
+        return None;
+    }
+    crate::hero_identity::hero(player.hero.as_deref()?)
+}
+
+fn paint_ward(
+    painter: &egui::Painter,
+    icon: Option<&egui::TextureHandle>,
+    ward: &Ward,
+    at: egui::Pos2,
+    radius: f32,
+    team: Color32,
+    ghost_alpha: Option<u8>,
+) -> bool {
+    let art = item_rect(at, radius);
+    let outline = Stroke::new(1.25_f32, team);
+    painter.rect_filled(art.expand(1.5), 3., Color32::from_black_alpha(210));
+    if let Some(icon) = icon {
+        // Same project-owned item asset pipeline as the Ward log; preserve
+        // the original yellow Observer and blue Sentry artwork. Team colour
+        // is only the outline, and ghost opacity does not hue-shift the art.
+        crate::icons::paint_fitted(
+            painter,
+            art,
+            icon,
+            ghost_alpha
+                .map(Color32::from_white_alpha)
+                .unwrap_or(Color32::WHITE),
+        );
+    } else {
+        // During asynchronous asset loading (including the web) the marker
+        // remains identifiable and clickable rather than disappearing.
+        let tint = if ward.sentry {
+            Color32::from_rgb(85, 172, 242)
+        } else {
+            Color32::from_rgb(242, 191, 65)
+        };
+        let tint = tint.gamma_multiply(ghost_alpha.map_or(1., |a| a as f32 / 255.));
+        if ward.sentry {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    at - vec2(0., radius),
+                    at + vec2(radius, 0.),
+                    at + vec2(0., radius),
+                    at - vec2(radius, 0.),
+                ],
+                tint,
+                Stroke::NONE,
+            ));
+        } else {
+            painter.circle_filled(at, radius, tint);
+        }
+    }
+    painter.rect_stroke(art.expand(1.5), 3., outline, egui::StrokeKind::Inside);
+    icon.is_some()
+}
+
+fn actor_portrait_rect(at: egui::Pos2, radius: f32, killer: bool) -> Rect {
+    let art = item_rect(at, radius);
+    let width = (radius * 3.4).clamp(15., 23.);
+    let height = width * 0.65;
+    let x = at.x
+        + if killer {
+            art.width() * 0.48
+        } else {
+            -art.width() * 0.48
+        };
+    Rect::from_center_size(pos2(x, art.top() - height / 2. - 3.), vec2(width, height))
+}
+
 fn killer_portrait_rect(at: egui::Pos2, radius: f32) -> Rect {
-    let width = (radius * 4.4).clamp(19., 32.);
-    let height = width * 0.64;
-    Rect::from_center_size(
-        at - vec2(0., radius + height / 2. + 3.),
-        vec2(width, height),
-    )
+    actor_portrait_rect(at, radius, true)
+}
+
+fn paint_placer(
+    ui: &Ui,
+    painter: &egui::Painter,
+    icons: &mut dyn crate::icons::Icons,
+    data: &VisionActions,
+    ward: &Ward,
+    at: egui::Pos2,
+    radius: f32,
+    alpha: u8,
+) -> bool {
+    let Some(hero) = recorded_placer(data, ward) else {
+        return false;
+    };
+    let Some(texture) = icons.get(ui.ctx(), "heroes", hero) else {
+        return false;
+    };
+    let portrait = actor_portrait_rect(at, radius, false);
+    let c = color(ward.team).gamma_multiply(alpha as f32 / 255.);
+    painter.line_segment(
+        [portrait.center_bottom(), item_rect(at, radius).left_top()],
+        Stroke::new(1.0_f32, c),
+    );
+    painter.rect_filled(portrait.expand(1.), 2., Color32::from_black_alpha(210));
+    crate::icons::paint_fitted(
+        painter,
+        portrait,
+        &texture,
+        Color32::from_white_alpha(alpha),
+    );
+    painter.rect_stroke(
+        portrait.expand(1.),
+        2.,
+        Stroke::new(1.0_f32, c),
+        egui::StrokeKind::Inside,
+    );
+    true
 }
 
 fn paint_removed_badge(
@@ -154,7 +246,7 @@ fn paint_removed_badge(
             let portrait = killer_portrait_rect(at, radius);
             let height = portrait.height();
             painter.line_segment(
-                [at - vec2(0., radius), portrait.center_bottom()],
+                [item_rect(at, radius).right_top(), portrait.center_bottom()],
                 Stroke::new(1.2_f32, c),
             );
             painter.rect_filled(portrait.expand(1.), 2., Color32::from_black_alpha(200));
@@ -179,15 +271,31 @@ fn paint_removed_badge(
                 false
             }
         }
-        Cause::LifetimeConsistent => {
-            let r = radius * 0.65;
+        Cause::LifetimeConsistent | Cause::Expired => {
+            let r = (radius * 0.72).max(3.5);
+            let at = item_rect(at, radius).right_bottom();
+            painter.circle_filled(at, r + 1., Color32::from_black_alpha(225));
             painter.circle_stroke(at, r, Stroke::new(1.1_f32, c));
             painter.line_segment([at, at - vec2(0., r * 0.66)], Stroke::new(1.1_f32, c));
             painter.line_segment([at, at + vec2(r * 0.52, 0.)], Stroke::new(1.1_f32, c));
             false
         }
+        Cause::Destroyed => {
+            // A known destruction without a real hero actor: small crossed badge.
+            let at = item_rect(at, radius).right_bottom();
+            let r = (radius * 0.45).max(2.5);
+            painter.circle_filled(at, r + 1., Color32::from_black_alpha(210));
+            painter.line_segment([at - vec2(r, r), at + vec2(r, r)], Stroke::new(1.1_f32, c));
+            painter.line_segment(
+                [at - vec2(r, -r), at + vec2(r, -r)],
+                Stroke::new(1.1_f32, c),
+            );
+            false
+        }
         Cause::Unknown => {
             // A hollow neutral dash is not a kill or timer.
+            let at = item_rect(at, radius).right_bottom();
+            painter.circle_filled(at, (radius * 0.65).max(3.), Color32::from_black_alpha(210));
             painter.line_segment(
                 [at - vec2(radius * 0.45, 0.), at + vec2(radius * 0.45, 0.)],
                 Stroke::new(1.2_f32, c),
@@ -356,62 +464,93 @@ pub(super) fn draw_map(
         }
     }
     let marker = (side / 75.).clamp(3., 7.);
+    let art = [false, true].map(|sentry| {
+        visible
+            .iter()
+            .find(|(w, _, _)| w.sentry == sentry)
+            .and_then(|(w, _, _)| icons.get(ui.ctx(), "items", item_key(w)))
+    });
     let hit = response.hover_pos().and_then(|mouse| {
         visible
             .iter()
             .rev()
-            .filter_map(|entry @ (_, at, state)| {
+            .filter_map(|entry @ (ward, at, state)| {
                 let marker_dist = mouse.distance(*at);
-                let portrait_dist = if matches!(
-                    state,
-                    Marker::Removed {
-                        cause: Cause::Hero(_),
-                        ..
-                    }
-                ) {
-                    let portrait = killer_portrait_rect(*at, marker);
-                    portrait
-                        .expand(2.)
-                        .contains(mouse)
-                        .then(|| mouse.distance(portrait.center()))
-                } else {
-                    None
-                };
-                (marker_dist <= marker + 4. || portrait_dist.is_some()).then(|| {
-                    (
-                        entry,
-                        marker_dist.min(portrait_dist.unwrap_or(f32::INFINITY)),
+                let portrait_dist = [
+                    recorded_placer(data, ward).map(|_| actor_portrait_rect(*at, marker, false)),
+                    matches!(
+                        state,
+                        Marker::Removed {
+                            cause: Cause::Hero(_),
+                            ..
+                        }
                     )
-                })
+                    .then(|| killer_portrait_rect(*at, marker)),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|rect| rect.expand(2.).contains(mouse))
+                .map(|rect| mouse.distance(rect.center()))
+                .min_by(f32::total_cmp);
+                (item_rect(*at, marker).expand(4.).contains(mouse) || portrait_dist.is_some()).then(
+                    || {
+                        (
+                            entry,
+                            marker_dist.min(portrait_dist.unwrap_or(f32::INFINITY)),
+                        )
+                    },
+                )
             })
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(entry, _)| entry)
     });
     let mut ghost_counts = [0usize; 4]; // hero, lifetime, unknown, actual portrait
+    let mut asset_counts = [0usize; 3]; // observer art, sentry art, known placer portrait
     for (ward, at, state) in &visible {
         let c = color(ward.team);
         let selected = hit.is_some_and(|(hit, _, _)| std::ptr::eq(*ward, *hit));
-        let radius = if matches!(state, Marker::Removed { .. }) {
-            marker
-        } else {
-            marker + if selected { 2. } else { 0. }
-        };
-        if selected && matches!(state, Marker::Removed { .. }) {
-            painter.circle_stroke(*at, marker + 2., Stroke::new(1.0_f32, Color32::WHITE));
+        let radius = marker;
+        if selected {
+            painter.rect_stroke(
+                item_rect(*at, radius).expand(3.),
+                3.,
+                Stroke::new(1.2_f32, Color32::WHITE),
+                egui::StrokeKind::Inside,
+            );
         }
-        match *state {
-            Marker::Removed { age, cause } => {
-                let alpha = 0.80 - 0.38 * (age / GHOST_SECONDS) as f32;
-                paint_ward(&painter, ward, *at, radius, c.gamma_multiply(alpha), true);
-                let portrait = paint_removed_badge(ui, &painter, icons, *at, radius, age, cause);
-                ghost_counts[match cause {
-                    Cause::Hero(_) => 0,
-                    Cause::LifetimeConsistent => 1,
-                    Cause::Unknown => 2,
-                }] += 1;
-                ghost_counts[3] += usize::from(portrait);
-            }
-            _ => paint_ward(&painter, ward, *at, radius, c, false),
+        let ghost_alpha = match *state {
+            Marker::Removed { age, .. } => Some((225. - 105. * (age / GHOST_SECONDS)) as u8),
+            _ => None,
+        };
+        let tex = art[usize::from(ward.sentry)].as_ref();
+        let team = c.gamma_multiply(ghost_alpha.map_or(1., |a| a as f32 / 255.));
+        asset_counts[usize::from(ward.sentry)] += usize::from(paint_ward(
+            &painter,
+            tex,
+            ward,
+            *at,
+            radius,
+            team,
+            ghost_alpha,
+        ));
+        asset_counts[2] += usize::from(paint_placer(
+            ui,
+            &painter,
+            icons,
+            data,
+            ward,
+            *at,
+            radius,
+            ghost_alpha.unwrap_or(255),
+        ));
+        if let Marker::Removed { age, cause } = *state {
+            let portrait = paint_removed_badge(ui, &painter, icons, *at, radius, age, cause);
+            ghost_counts[match cause {
+                Cause::Hero(_) => 0,
+                Cause::LifetimeConsistent | Cause::Expired => 1,
+                Cause::Unknown | Cause::Destroyed => 2,
+            }] += 1;
+            ghost_counts[3] += usize::from(portrait);
         }
     }
     if let Some((ward, _, state)) = hit {
@@ -419,6 +558,8 @@ pub(super) fn draw_map(
             Marker::Removed { cause, .. } => {
                 let detail = match cause {
                     Cause::Hero(hero) => format!("Recorded killer: {}", crate::hero_title(hero)),
+                    Cause::Expired => "Expired (self-death log and recorded lifetime)".into(),
+                    Cause::Destroyed => ward.removal_actor.as_ref().map_or_else(||"Destroyed (actor not known)".into(),|actor|format!("Recorded destroyer: {}",actor.strip_prefix("npc_dota_").unwrap_or(actor).replace('_'," "))),
                     Cause::LifetimeConsistent => {
                         "Likely timer expiry: recorded lifetime matches the nominal duration (not confirmed)".into()
                     }
@@ -441,7 +582,43 @@ pub(super) fn draw_map(
             ),
             Marker::Placement => (
                 ward.placed,
-                "Recorded placement; no simultaneous coverage".into(),
+                match ward
+                    .removed
+                    .and_then(|r| classify(ward, Some(r), known_rules))
+                {
+                    Some(Marker::Removed {
+                        cause: Cause::Hero(hero),
+                        ..
+                    }) => format!("Recorded killer: {}", crate::hero_title(hero)),
+                    Some(Marker::Removed {
+                        cause: Cause::Expired,
+                        ..
+                    }) => "Expired (self-death log and recorded lifetime)".into(),
+                    Some(Marker::Removed {
+                        cause: Cause::Destroyed,
+                        ..
+                    }) => ward.removal_actor.as_ref().map_or_else(
+                        || "Destroyed (actor not known)".into(),
+                        |actor| {
+                            format!(
+                                "Recorded destroyer: {}",
+                                actor
+                                    .strip_prefix("npc_dota_")
+                                    .unwrap_or(actor)
+                                    .replace('_', " ")
+                            )
+                        },
+                    ),
+                    Some(Marker::Removed {
+                        cause: Cause::LifetimeConsistent,
+                        ..
+                    }) => "Likely timer expiry (not confirmed)".into(),
+                    Some(Marker::Removed {
+                        cause: Cause::Unknown,
+                        ..
+                    }) => "Removal recorded; cause unknown".into(),
+                    _ => "No removal recorded".into(),
+                },
                 "Click to seek placement",
             ),
         };
@@ -455,7 +632,7 @@ pub(super) fn draw_map(
             });
         }
         response.clone().on_hover_text(format!(
-            "{} · {} · {}\nPlaced {} · Ended {}\n{}\n{}",
+            "{} · {}\nPlaced by {} · Placed {} · Ended {}\n{}\n{}",
             if ward.team == 2 {
                 "Radiant"
             } else if ward.team == 3 {
@@ -464,7 +641,9 @@ pub(super) fn draw_map(
                 "Unknown team"
             },
             if ward.sentry { "Sentry" } else { "Observer" },
-            crate::hero_title(&player_name(data, ward.owner)),
+            recorded_placer(data, ward)
+                .map(crate::hero_title)
+                .unwrap_or_else(|| "Unknown".into()),
             crate::clock_label(ward.placed),
             ward.removed
                 .map(crate::clock_label)
@@ -539,6 +718,7 @@ pub(super) fn draw_map(
             egui::Id::new("vision-marker-probe"),
             (halo_count, ghost_counts, at_time && !global_timeline),
         );
+        d.insert_temp(egui::Id::new("vision-asset-probe"), asset_counts);
     });
     seek
 }
@@ -563,6 +743,8 @@ mod tests {
             placed,
             removed,
             killer: killer.map(str::to_owned),
+            end_reason: Default::default(),
+            removal_actor: None,
         }
     }
 
@@ -735,6 +917,97 @@ mod tests {
         assert_eq!(render(None, vec![]).0, None);
         assert!(!probe().2);
         assert!(!icons.requests.is_empty());
+    }
+
+    struct AssetIcons {
+        observer: egui::TextureHandle,
+        sentry: egui::TextureHandle,
+        placer: egui::TextureHandle,
+        killer: egui::TextureHandle,
+        requests: Vec<(String, String)>,
+    }
+    impl crate::icons::Icons for AssetIcons {
+        fn get(
+            &mut self,
+            _: &egui::Context,
+            kind: &str,
+            name: &str,
+        ) -> Option<egui::TextureHandle> {
+            self.requests.push((kind.into(), name.into()));
+            match (kind, name) {
+                ("items", "ward_observer") => Some(self.observer.clone()),
+                ("items", "ward_sentry") => Some(self.sentry.clone()),
+                ("heroes", "sniper") => Some(self.placer.clone()),
+                ("heroes", "axe") => Some(self.killer.clone()),
+                _ => None,
+            }
+        }
+    }
+    #[test]
+    fn ward_item_art_and_known_placer_and_killer_are_painted_on_wide_and_narrow_maps() {
+        for (width, height) in [(1400., 650.), (390., 360.)] {
+            let ctx = egui::Context::default();
+            let make = |name, color| {
+                ctx.load_texture(
+                    name,
+                    egui::ColorImage::filled([8, 5], color),
+                    Default::default(),
+                )
+            };
+            let mut icons = AssetIcons {
+                observer: make("observer", Color32::YELLOW),
+                sentry: make("sentry", Color32::BLUE),
+                placer: make("placer", Color32::GREEN),
+                killer: make("killer", Color32::RED),
+                requests: vec![],
+            };
+            let mut obs = ward(false, -2000., 2000., 0., None, None);
+            obs.owner = Some(1);
+            let mut ghost = ward(true, 2000., -2000., 0., Some(40.), Some("axe"));
+            // Wrong team owner metadata must not result in a made-up portrait.
+            ghost.owner = Some(1);
+            let data = VisionActions {
+                players: [(
+                    1,
+                    super::super::ActionPlayer {
+                        hero: Some("sniper".into()),
+                        team: Some(2),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                wards: vec![obs, ghost],
+                duration: 80.,
+            };
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, height))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        super::super::show_at_clock(ui, &data, &mut icons, None, Some(60.));
+                    });
+                },
+            );
+            let asset_counts = ctx
+                .data(|d| d.get_temp::<[usize; 3]>(egui::Id::new("vision-asset-probe")))
+                .unwrap();
+            assert_eq!(asset_counts, [1, 1, 1]);
+            let marker_counts = ctx
+                .data(|d| {
+                    d.get_temp::<([usize; 2], [usize; 4], bool)>(egui::Id::new(
+                        "vision-marker-probe",
+                    ))
+                })
+                .unwrap();
+            assert_eq!(marker_counts.1, [1, 0, 0, 1]);
+            for texture in [&icons.observer, &icons.sentry, &icons.placer, &icons.killer] {
+                assert!(frame.shapes.iter().any(
+                    |s| matches!(&s.shape,egui::Shape::Mesh(m) if m.texture_id==texture.id())
+                ));
+            }
+        }
     }
 
     #[test]

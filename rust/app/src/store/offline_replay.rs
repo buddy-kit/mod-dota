@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 const MAX_SECONDS: i64 = 6 * 3600;
 
 // Exactly one importer runs per daemon. Intermediate progress never writes to
@@ -450,9 +450,13 @@ impl Observer for Capture {
         Ok(())
     }
     fn on_combat_log(&mut self, ctx: &Context, entry: &CombatLogEntry) -> ObserverResult {
-        if let Some((clock, _, _)) = game_clock(ctx) {
+        if let Some((clock, _, state)) = game_clock(ctx) {
             crate::offline_metrics::observe(&mut self.metrics, clock, entry);
-            self.vision.death(clock, entry);
+            // Post-game cleanup logs have a frozen replay cursor; do not
+            // attribute them as ward deaths at the match-end timestamp.
+            if state != 6 {
+                self.vision.death(clock, entry);
+            }
         }
         if entry.r#type() != DotaCombatlogTypes::DotaCombatlogDeath
             || entry.is_target_illusion().unwrap_or(false)
@@ -814,7 +818,9 @@ pub(crate) fn status(db: &Connection, id: i64) -> Result<OfflineReplayStatus> {
     }
     let s: Option<String> = db
         .query_row(
-            "SELECT status FROM match_offline_replay WHERE match_id=?1 AND version=?2",
+            // Preserve previously indexed history when the original .dem is no
+            // longer present. The scanner reindexes version 6 if available.
+            "SELECT status FROM match_offline_replay WHERE match_id=?1 AND (version=?2 OR (version=6 AND status='ready'))",
             params![id, VERSION],
             |r| r.get(0),
         )

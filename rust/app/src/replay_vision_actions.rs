@@ -1,6 +1,6 @@
-use dota_review::vision_actions::{VisionActions, Ward};
+use dota_review::vision_actions::{VisionActions, Ward, WardDeathEvent, apply_ward_death_evidence};
 use source2_demo::{prelude::*, proto::CDotaUserMsgSpectatorPlayerUnitOrders};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(crate) struct Capture {
@@ -8,7 +8,9 @@ pub(crate) struct Capture {
     active: HashMap<u32, usize>,
     orders_seen: HashMap<u8, (i32, i32)>,
     controller_slots: HashMap<u8, u8>,
-    deaths: Vec<(bool, f64, f64, f64, String)>,
+    deaths: Vec<WardDeathEvent>,
+    seen_alive: HashSet<u32>,
+    observed_deaths: HashMap<usize, f64>,
 }
 fn n(e: &Entity, k: &str) -> Option<f64> {
     match e.get_property(k).ok()? {
@@ -128,12 +130,30 @@ impl Capture {
         let handle = e.handle();
         if event == EntityEvents::Deleted {
             if let Some(i) = self.active.get(&handle).copied() {
-                self.data.wards[i].removed = Some(clock);
+                // Entity cleanup is several seconds later than actual death.
+                // Preserve the earlier observed death; deletion alone is not
+                // enough to identify a killer (it can also be a PVS exit).
+                self.data.wards[i].removed.get_or_insert(clock);
             }
             return;
         }
+        let life = n(e, "m_lifeState");
+        let health = n(e, "m_iHealth");
+        let dead = life.is_some_and(|l| l > 0.) || health.is_some_and(|h| h <= 0.);
+        let alive = life == Some(0.) && health.is_none_or(|h| h > 0.);
         if let Some(&i) = self.active.get(&handle) {
-            self.data.wards[i].removed = None;
+            if dead && event == EntityEvents::Updated && self.seen_alive.contains(&handle) {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.observed_deaths.entry(i)
+                {
+                    entry.insert(clock);
+                    self.data.wards[i].removed = Some(clock);
+                }
+            } else if alive && !self.observed_deaths.contains_key(&i) {
+                // Returning to PVS while alive invalidates a prior deletion.
+                self.seen_alive.insert(handle);
+                self.data.wards[i].removed = None;
+            }
             return;
         }
         let Some(team) = n(e, "m_iTeamNum").filter(|v| *v == 2. || *v == 3.) else {
@@ -160,7 +180,12 @@ impl Capture {
             placed: clock,
             removed: None,
             killer: None,
+            end_reason: Default::default(),
+            removal_actor: None,
         });
+        if alive {
+            self.seen_alive.insert(handle);
+        }
     }
     pub fn death(&mut self, clock: f64, entry: &CombatLogEntry) {
         if entry.r#type() != source2_demo::proto::DotaCombatlogTypes::DotaCombatlogDeath {
@@ -174,46 +199,46 @@ impl Capture {
             "npc_dota_sentry_wards" => true,
             _ => return,
         };
-        if entry.is_attacker_illusion().unwrap_or(false) {
-            return;
-        }
-        let Some(killer) = entry
-            .attacker_name()
-            .ok()
-            .and_then(dota_review::hero_identity::hero)
-        else {
-            return;
-        };
-        let Some((x, y)) = entry
+        let attacker = entry.attacker_name().ok().map(str::to_owned);
+        let position = entry
             .location_x()
             .ok()
             .zip(entry.location_y().ok())
             .filter(|(x, y)| x.is_finite() && y.is_finite())
-        else {
-            return;
-        };
-        self.deaths
-            .push((sentry, clock, x as f64, y as f64, killer.into()));
+            .map(|(x, y)| [x as f64, y as f64]);
+        // A missing location is normal for ward DEATH records. Their target
+        // team and exact life-state tick identify the victim safely.
+        let team = entry
+            .target_team()
+            .ok()
+            .and_then(|t| u8::try_from(t).ok())
+            .filter(|t| *t == 2 || *t == 3);
+        self.deaths.push(WardDeathEvent {
+            sentry,
+            team,
+            clock,
+            position,
+            attacker,
+            attacker_illusion: entry.is_attacker_illusion().unwrap_or(false),
+        });
     }
     pub fn finish(mut self) -> VisionActions {
-        for (sentry, t, x, y, killer) in self.deaths {
-            let mut candidates = self.data.wards.iter_mut().filter(|w| {
-                w.sentry == sentry
-                    && w.placed <= t
-                    && w.removed.is_some_and(|r| (r - t).abs() < 3.)
-                    && (w.x - x).hypot(w.y - y) < 120.
-            });
-            if let Some(ward) = candidates.next() {
-                if candidates.next().is_none() {
-                    ward.killer = Some(killer);
-                }
-            }
-        }
+        let observed: Vec<_> = self.observed_deaths.into_iter().collect();
+        apply_ward_death_evidence(&mut self.data.wards, &observed, &self.deaths);
         for w in &mut self.data.wards {
-            w.owner = w
-                .owner
-                .and_then(|id| self.controller_slots.get(&id).copied())
-                .filter(|id| self.data.players.get(id).and_then(|p| p.team) == Some(w.team));
+            // m_nPlayerOwnerID is a PlayerResource player ID; mapping it
+            // unconditionally via an order-controller lookup discarded owners
+            // that never produced a spectator order. Prefer a team-validated
+            // direct ID, using the controller mapping only as fallback.
+            w.owner = w.owner.and_then(|id| {
+                if self.data.players.get(&id).and_then(|p| p.team) == Some(w.team) {
+                    Some(id)
+                } else {
+                    self.controller_slots.get(&id).copied().filter(|slot| {
+                        self.data.players.get(slot).and_then(|p| p.team) == Some(w.team)
+                    })
+                }
+            });
         }
         self.data
     }
