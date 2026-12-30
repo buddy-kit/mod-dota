@@ -377,7 +377,11 @@ fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor) -> Resul
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        share::offer(draft)?;
+        share::CardView {
+            lead: Some("Hero"),
+            slots: Some(6),
+            ..Default::default()
+        }.offer(draft)?;
         Ok(())
     })();
     if created && written.is_err() {

@@ -12,7 +12,7 @@ jobs:
     uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-2
     with:
       # Review only: switch to the published Buddy tag before release; keep canonical SDK paths.
-      buddy_ref: 240e9b72117c91e85d58678c2f2453f4a0a07a98
+      buddy_ref: 8b0f8ba750dce82e4a956ca1cc98b79a833d607d
       plugin_id: dota2
       plugin_dir: mod-dota
       metadata_path: plugin.json
