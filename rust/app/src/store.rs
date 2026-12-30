@@ -507,7 +507,7 @@ impl Store {
         crate::draft::observe_peers(&mut latest, &teammates);
         // Seeking does not change the size of a recording. SQLite's octet_length
         // reads the stored byte length without loading each JSON payload.
-        let bytes = blocks::stored_bytes(&self.db, id)?;
+        let bytes = blocks::recording_bytes(&self.db, id)?;
         let cached = blocks::cached_review(&self.db, id)?;
         let pending = progressive && cached.is_none() && blocks::closed(&self.db, id)?;
         let index = match cached {
