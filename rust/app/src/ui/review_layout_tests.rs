@@ -76,6 +76,8 @@ pub(super) fn archived_app() -> (BuddyApp, Receiver<ClientCommand>, tempfile::Te
             graphs: Default::default(),
             combat: Default::default(),
             snapshot_bytes: Some(12_300_000),
+            transfer_bytes_estimate: Some(44_000_000),
+            last_transfer_bytes: None,
             summary,
             replay: Default::default(),
             latest: raw,

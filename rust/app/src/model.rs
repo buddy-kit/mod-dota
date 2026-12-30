@@ -154,6 +154,12 @@ pub struct MatchDetail {
     /// Retains the historical wire field name for older clients.
     #[serde(default)]
     pub snapshot_bytes: Option<u64>,
+    /// Approximate compressed full replay transfer, not the social preview.
+    #[serde(default)]
+    pub transfer_bytes_estimate: Option<u64>,
+    /// Exact byte length measured when the most recent full archive was prepared.
+    #[serde(default)]
+    pub last_transfer_bytes: Option<u64>,
     #[serde(default)]
     pub replay: crate::replay::ReplayData,
     #[serde(default)]

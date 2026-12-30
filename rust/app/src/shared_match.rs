@@ -465,6 +465,9 @@ fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor, stage: &
     if created && written.is_err() {
         let _ = std::fs::remove_file(&path);
     }
+    if written.is_ok() {
+        let _ = crate::store::report_size::record(db,match_id,bytes.len());
+    }
     written
 }
 
