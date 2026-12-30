@@ -76,6 +76,10 @@ impl BuddyApp {
                         }
                         self.report_ui.awaiting = None;
                     }
+                    ReportStatus::Cancelled => {
+                        self.toasts.success("Report cancelled");
+                        self.report_ui.awaiting = None;
+                    }
                     ReportStatus::Failed => {
                         let language = i18n::current(ctx);
                         let detail = delivery.error.as_deref().unwrap_or_default();
@@ -138,10 +142,11 @@ impl BuddyApp {
             .report_delivery
             .as_ref()
             .filter(|r| r.draft.report_id == draft.report_id);
-        let failed = delivery.is_some_and(|record| record.status == ReportStatus::Failed);
+        let failed = delivery.is_some_and(|record| matches!(record.status, ReportStatus::Failed | ReportStatus::Cancelled));
+        let cancelling = delivery.is_some_and(|r| r.status == ReportStatus::Cancelling);
         let pending = self.report_ui.awaiting.as_ref() == Some(&draft.report_id)
             || delivery.is_some_and(|r| {
-                matches!(r.status, ReportStatus::Preparing | ReportStatus::Sending)
+                matches!(r.status, ReportStatus::Preparing | ReportStatus::Sending | ReportStatus::Cancelling)
             });
         let sending_other = self
             .report_ui
@@ -150,10 +155,11 @@ impl BuddyApp {
             .is_some_and(|id| id != &draft.report_id)
             || snapshot.report_delivery.as_ref().is_some_and(|r| {
                 r.draft.report_id != draft.report_id
-                    && matches!(r.status, ReportStatus::Preparing | ReportStatus::Sending)
+                    && matches!(r.status, ReportStatus::Preparing | ReportStatus::Sending | ReportStatus::Cancelling)
             });
         let width = (ui.ctx().content_rect().width() - 24.).clamp(120., 350.);
         let mut submit = None;
+        let mut cancel = None;
         let mut settings = false;
         egui::Popup::from_response(&anchor)
             .id(anchor.id.with("report_form"))
@@ -187,7 +193,9 @@ impl BuddyApp {
                 );
                 ui.small(l.text("The full recorded match will be sent to the report server."));
                 // Reserve space so background progress does not move controls.
-                let (fraction, label) = if pending {
+                let (fraction, label) = if cancelling {
+                    (0.0, l.text("Cancelling…").to_owned())
+                } else if pending {
                     match delivery.and_then(|r| r.progress) {
                         Some((sent, total)) if sent == total => (
                             1.0,
@@ -231,13 +239,18 @@ impl BuddyApp {
                     ui.horizontal_wrapped(|ui| {
                         if pending {
                             ui.spinner();
-                            ui.label(if delivery.is_some_and(|r| r.waiting_since_ms.is_some()) {
+                            ui.label(if cancelling {
+                                l.text("Cancelling…")
+                            } else if delivery.is_some_and(|r| r.waiting_since_ms.is_some()) {
                                 l.text("Verifying delivery…")
                             } else if delivery.is_none_or(|r| r.status == ReportStatus::Preparing) {
                                 l.text("Preparing…")
                             } else {
                                 l.text("Sending…")
                             });
+                            if ui.add_enabled(!cancelling, egui::Button::new(l.text("Cancel"))).clicked() {
+                                cancel = Some(draft.report_id.clone());
+                            }
                         } else {
                             let same_server =
                                 delivery.is_none_or(|r| r.endpoint == snapshot.report_endpoint);
@@ -272,6 +285,9 @@ impl BuddyApp {
                     });
                 }
             });
+        if let Some(id) = cancel {
+            self.send(ClientCommand::CancelReport(id));
+        }
         if let Some(draft) = submit {
             self.report_ui.awaiting = Some(draft.report_id.clone());
             self.send(ClientCommand::SendReport(draft));

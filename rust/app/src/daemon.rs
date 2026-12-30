@@ -775,6 +775,7 @@ async fn socket_commands(
                         let destination = state.blocking(|s| {anyhow::ensure!(!s.config.report_endpoint.is_empty(),"Configure a report server in Settings.");Ok(s.config.report_endpoint.clone())}).await;
                         destination.and_then(|destination| state.reports.start(state.clone(), draft, destination))
                     },
+                    ClientCommand::CancelReport(id)=>state.reports.cancel(&id),
                     ClientCommand::SubscribeTeamUpdates=>{fast_team=true;Ok(())},
                     ClientCommand::SimulateOverlay{request_id,match_id,cursor}=>{
                         replay=Some(state.simulations.start(state,request_id,match_id,cursor));Ok(())

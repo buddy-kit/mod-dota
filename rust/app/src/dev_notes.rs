@@ -112,7 +112,8 @@ pub fn next_auto(db: &Connection, now: i64) -> Result<Option<ReportDraft>> {
         AND EXISTS(SELECT 1 FROM dev_notes n WHERE n.match_id=m.id)
         AND NOT EXISTS(SELECT 1 FROM dev_notes n WHERE n.match_id=m.id AND n.updated_ms>?1-5000)
         AND NOT EXISTS(SELECT 1 FROM dev_notes n WHERE n.match_id=m.id AND n.editing!=0)
-        AND (u.match_id IS NULL OR (u.status!='sent' AND u.updated_ms<?1-30000))
+        AND (u.match_id IS NULL OR (u.status NOT IN ('sent','cancelled') AND u.updated_ms<?1-30000))
+        AND NOT EXISTS(SELECT 1 FROM match_uploads x WHERE x.match_id=m.id AND x.status='cancelled')
         ORDER BY m.last_seen LIMIT 1",
     )?;
     let row = query
@@ -213,6 +214,8 @@ mod tests {
         delivery(db, &draft, "failed").unwrap();
         let retry = next_auto(db, future).unwrap().unwrap();
         assert_eq!(retry, draft);
+        delivery(db, &draft, "cancelled").unwrap();
+        assert!(next_auto(db, future).unwrap().is_none(), "Cancellation must suppress automatic resend");
         delivery(db, &draft, "sent").unwrap();
         assert_eq!(uploads(db).unwrap()[&match_id], "sent");
         assert!(next_auto(db, future).unwrap().is_none());
