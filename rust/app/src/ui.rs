@@ -7,7 +7,7 @@ mod recommendation_log;
 mod review_activity;
 mod review_draft;
 mod review_graphs;
-mod review_map;
+pub(crate) mod review_map;
 mod review_scoreboard;
 pub(crate) mod settings;
 mod timeline;
@@ -1352,7 +1352,7 @@ impl BuddyApp {
                 return;
             }
             if let Some(stats) = offline.filter(|_|analysis != dota_review::offline_stats::Tab::Overview) {
-                let seek = if analysis == dota_review::offline_stats::Tab::Vision { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::vision_actions::show_with_map(ui, &stats.vision_actions, &mut app.icons, bg.as_ref()) } else if analysis == dota_review::offline_stats::Tab::Teamfights { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::offline_stats::show_teamfights_with_map(ui,stats,&mut app.icons,bg.as_ref()) } else { dota_review::offline_stats::show(ui, analysis, stats, &mut app.icons) }; if let Some(clock) = seek {
+                let seek = if analysis == dota_review::offline_stats::Tab::Vision { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::vision_actions::show_at_clock(ui, &stats.vision_actions, &mut app.icons, bg.as_ref(), detail.requested_clock.or(detail.clock)) } else if analysis == dota_review::offline_stats::Tab::Movement { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::offline_stats::show_movement_with_map(ui, stats, &mut app.icons, bg.as_ref(), detail.requested_clock.or(detail.clock)) } else if analysis == dota_review::offline_stats::Tab::Teamfights { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::offline_stats::show_teamfights_with_map(ui,stats,&mut app.icons,bg.as_ref()) } else { dota_review::offline_stats::show(ui, analysis, stats, &mut app.icons) }; if let Some(clock) = seek {
                     let target = MatchSelection { id, clock: Some(clock) };
                     app.review_target = Some(target);
                     app.seek_pending = false;

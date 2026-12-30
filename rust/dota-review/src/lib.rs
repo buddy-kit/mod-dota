@@ -6,6 +6,7 @@ pub mod dashboard;
 pub mod kill_feed;
 pub mod combat_strip;
 pub mod theme;
+mod review_tabs;
 pub mod i18n {
     pub use dk2b_locales::Language;
     pub fn lang(ui: &egui::Ui) -> Language {

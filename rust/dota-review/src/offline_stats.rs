@@ -18,6 +18,10 @@ pub struct OfflineStats {
     pub evidence: Evidence,
     pub advanced: crate::advanced_stats::AdvancedStats,
     pub vision_actions: crate::vision_actions::VisionActions,
+    /// Existing replay-index trajectories, attached only to a review response.
+    /// Older serialized stats omit this field; import offline_tracks separately.
+    #[serde(skip_serializing_if = "crate::replay_tracks::is_empty")]
+    pub movement_tracks: crate::replay_tracks::Tracks,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -600,6 +604,12 @@ impl Tab {
     }
 }
 impl OfflineStats {
+    pub fn attach_movement_tracks(&mut self, tracks: &crate::replay_tracks::Tracks) {
+        // Avoid replacing newer data with an empty legacy replay index.
+        if !crate::replay_tracks::is_empty(tracks) {
+            self.movement_tracks.clone_from(tracks);
+        }
+    }
     pub fn has_data(&self) -> bool {
         self.players.iter().any(|p| p.hero.is_some()) && self.last_clock.is_some()
     }
@@ -614,12 +624,14 @@ pub fn tabs_with_chat(ui: &mut Ui, id: impl std::hash::Hash, chat_available: boo
     if !chat_available && tab == Tab::Chat {
         tab = Tab::Overview;
     }
-    ui.horizontal_wrapped(|ui| {
-        for choice in Tab::ALL {
-            ui.selectable_value(&mut tab, choice, tr(ui, choice.label()));
-        }
-        if chat_available {
-            ui.selectable_value(&mut tab, Tab::Chat, tr(ui, "Chat"));
+    crate::review_tabs::row(ui, crate::review_tabs::Level::Section, |ui| {
+        for choice in Tab::ALL.into_iter().chain(chat_available.then_some(Tab::Chat)) {
+            let label = tr(ui, choice.label());
+            let response = crate::review_tabs::select(ui, crate::review_tabs::Level::Section, &mut tab, choice, label);
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(("review-main-tab-test", choice)), response.rect));
+            #[cfg(not(test))]
+            let _ = response;
         }
     });
     ui.data_mut(|d| d.insert_temp(id, tab));
@@ -683,7 +695,7 @@ fn hero_cell(ui: &mut Ui, slot: usize, p: &PlayerStats, icons: &mut dyn Icons) {
     });
 }
 #[path = "advanced_ui.rs"]
-mod advanced_ui;
+pub(crate) mod advanced_ui;
 fn stats_surface() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::SURFACE.gamma_multiply(0.55))
@@ -728,9 +740,15 @@ fn submode(ui: &mut Ui, id: &str, choices: &[&str]) -> usize {
         .data(|d| d.get_temp::<usize>(key))
         .unwrap_or(0)
         .min(choices.len() - 1);
-    ui.horizontal_wrapped(|ui| {
+    // Child views have a quieter rail; an inner chart/table choice is a filter.
+    let level = match id {
+        "economy-chart" | "purchase-mode" | "ability-mode" => crate::review_tabs::Level::Filter,
+        _ => crate::review_tabs::Level::View,
+    };
+    crate::review_tabs::row(ui, level, |ui| {
         for (i, label) in choices.iter().enumerate() {
-            let response = ui.selectable_value(&mut mode, i, tr(ui, label));
+            let label = tr(ui, label);
+            let response = crate::review_tabs::select(ui, level, &mut mode, i, label);
             #[cfg(test)]
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new(("submode-test", id, i)), response.rect));
@@ -739,6 +757,8 @@ fn submode(ui: &mut Ui, id: &str, choices: &[&str]) -> usize {
         }
     });
     ui.data_mut(|d| d.insert_temp(key, mode));
+    #[cfg(test)]
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(("submode-current-test", id)), mode));
     mode
 }
 fn section(ui: &mut Ui, title: &str, description: &str) {
@@ -1144,8 +1164,19 @@ fn bar_compare(
         ui.label(RichText::new(metric_title(ui, title)).size(13.).strong());
         let max = values.iter().flatten().copied().fold(0., f64::max).max(1.);
         let width = ui.available_width().max(1.);
-        let gap = 6.;
-        let col = (width - gap) * 0.5;
+        let gap = 6_f32.min(width * 0.1);
+        let col = ((width - gap) * 0.5).max(1.);
+        let columns = advanced_ui::BarColumns::new(
+            col,
+            advanced_ui::bar_value_width(
+                ui,
+                values
+                    .iter()
+                    .map(|v| v.map(fmt).unwrap_or_else(|| "-".into())),
+            ),
+            27.,
+            if col > 205. { 100. } else { 0. },
+        );
         let height = 20.;
         let (rect, _) = ui.allocate_exact_size(vec2(width, 5. * height), egui::Sense::hover());
         for team in 0..2 {
@@ -1160,7 +1191,7 @@ fn bar_compare(
                 let top = rect.top() + r as f32 * height;
                 let row = egui::Rect::from_min_size(pos2(left, top), vec2(col, height));
                 let painter = ui.painter().with_clip_rect(row);
-                let portrait = egui::Rect::from_min_size(row.min + vec2(1., 1.), vec2(27., 17.));
+                let portrait = columns.art(row, 17.);
                 let title = s.players[i]
                     .hero
                     .as_deref()
@@ -1177,38 +1208,15 @@ fn bar_compare(
                 }
                 let val = values[i].map(fmt).unwrap_or_else(|| "–".into());
                 let num = egui::FontId::monospace(11.);
-                let val_width = painter
-                    .layout_no_wrap(val.clone(), num.clone(), theme::PAPER)
-                    .size()
-                    .x
-                    + 4.;
-                let available = (row.width() - 32. - val_width).max(1.);
-                let name_width = if col > 205. {
-                    (available * 0.52).min(100.)
-                } else {
-                    0.
-                };
-                if name_width > 0. {
-                    let text = egui::Rect::from_min_size(
-                        row.min + vec2(31., 0.),
-                        vec2(name_width, height),
-                    );
-                    let p = painter.with_clip_rect(text);
-                    p.text(
-                        text.left_center(),
-                        Align2::LEFT_CENTER,
-                        &title,
-                        egui::FontId::proportional(10.5),
-                        team_color(i),
-                    );
-                }
-                let bar = egui::Rect::from_min_max(
-                    pos2(left + 31. + name_width, top + 7.),
-                    pos2(
-                        (row.right() - val_width - 3.).max(left + 32. + name_width),
-                        top + 13.,
-                    ),
+                advanced_ui::bar_label(
+                    &painter,
+                    columns.label(row),
+                    &title,
+                    egui::FontId::proportional(10.5),
+                    team_color(i),
+                    false,
                 );
+                let bar = columns.plot(row, 6.);
                 painter.rect_filled(bar, 2., theme::EDGE.gamma_multiply(0.25));
                 if let Some(v) = values[i] {
                     painter.rect_filled(
@@ -1220,13 +1228,7 @@ fn bar_compare(
                         team_color(i),
                     );
                 }
-                painter.text(
-                    row.right_center() - vec2(1., 0.),
-                    Align2::RIGHT_CENTER,
-                    &val,
-                    num,
-                    theme::PAPER,
-                );
+                advanced_ui::bar_label(&painter, columns.value(row), &val, num, theme::PAPER, true);
                 ui.interact(row, ui.id().with((title.as_str(), i)), egui::Sense::hover())
                     .on_hover_text(format!("{title}: {val}"));
                 #[cfg(test)]
@@ -1237,45 +1239,112 @@ fn bar_compare(
         }
     });
 }
-fn damage_mix(ui: &mut Ui, p: &PlayerStats, max: u64, evidence: bool) {
-    if !evidence {
-        ui.weak("—");
-        return;
-    }
-    let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width().max(80.), 13.),
-        egui::Sense::hover(),
+const DAMAGE_MIX: [(&str, Color32); 4] = [
+    ("Physical", PHYSICAL),
+    ("Magical", MAGICAL),
+    ("Pure", PURE),
+    ("Other damage", OTHER),
+];
+fn damage_values(p: &PlayerStats) -> [u64; 4] {
+    [p.physical, p.magical, p.pure, p.other_damage]
+}
+fn damage_total(filter: &advanced_ui::CategoryFilter, values: [u64; 4]) -> u64 {
+    filter.total(DAMAGE_MIX.iter().zip(values).map(|((key, _), v)| (*key, v)))
+}
+fn damage_mix_tooltip(ui: &Ui, filter: &advanced_ui::CategoryFilter, values: [u64; 4]) -> String {
+    let mut text = format!(
+        "{}: {}",
+        tr(ui, "Total"),
+        number_text(damage_total(filter, values))
     );
-    ui.painter().rect_filled(r, 2., theme::INK);
+    for ((key, _), v) in DAMAGE_MIX
+        .into_iter()
+        .zip(values)
+        .filter(|((key, _), _)| filter.visible(key))
+    {
+        text.push_str(&format!("\n{}: {}", tr(ui, key), number_text(v)));
+    }
+    text
+}
+/// Draw the common damage mix, optionally showing normalized team percentages.
+fn paint_damage_mix(
+    ui: &Ui,
+    painter: &egui::Painter,
+    r: egui::Rect,
+    slot: usize,
+    values: [u64; 4],
+    max: u64,
+    filter: &advanced_ui::CategoryFilter,
+    percent: bool,
+) {
+    painter.rect_filled(r, 2., theme::INK);
     let mut start = r.left();
-    for (value, color) in [
-        (p.physical, PHYSICAL),
-        (p.magical, MAGICAL),
-        (p.pure, PURE),
-        (p.other_damage, OTHER),
-    ] {
-        let end = (start + r.width() * (value as f32 / max.max(1) as f32)).min(r.right());
+    for ((key, color), value) in DAMAGE_MIX.into_iter().zip(values) {
+        let end = (start + r.width() * filter.animated_fraction(ui, slot, key, value, max))
+            .min(r.right());
         if end > start {
-            ui.painter().rect_filled(
+            painter.rect_filled(
                 egui::Rect::from_min_max(pos2(start, r.top()), pos2(end, r.bottom())),
-                0.,
+                1.,
                 color,
             );
+            if percent && end - start > 42. && filter.visible(key) {
+                painter.text(
+                    pos2((start + end) / 2., r.center().y),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}%", 100. * value as f64 / max.max(1) as f64),
+                    egui::FontId::monospace(11.),
+                    theme::CANVAS,
+                );
+            }
         }
         start = end;
     }
-    let lang = crate::i18n::lang(ui);
-    response.on_hover_text(format!(
-        "{}: {}\n{}: {}\n{}: {}\n{}: {}",
-        lang.text("Physical"),
-        number_text(p.physical),
-        lang.text("Magical"),
-        number_text(p.magical),
-        lang.text("Pure"),
-        number_text(p.pure),
-        lang.text("Other damage"),
-        p.other_damage
-    ));
+}
+fn damage_mix(
+    ui: &mut Ui,
+    p: &PlayerStats,
+    slot: usize,
+    max: u64,
+    evidence: bool,
+    filter: &advanced_ui::CategoryFilter,
+    value_width: f32,
+) {
+    if !evidence {
+        ui.weak("-");
+        return;
+    }
+    let width = ui.available_width().max(1.);
+    let columns = advanced_ui::BarColumns::new(width, value_width, 0., 0.);
+    let (row, response) = ui.allocate_exact_size(vec2(width, 19.), egui::Sense::hover());
+    let painter = ui.painter_at(row);
+    let values = damage_values(p);
+    paint_damage_mix(
+        ui,
+        &painter,
+        columns.plot(row, 13.),
+        slot,
+        values,
+        max,
+        filter,
+        false,
+    );
+    advanced_ui::bar_label(
+        &painter,
+        columns.value(row),
+        &number_text(damage_total(filter, values)),
+        egui::FontId::monospace(11.),
+        theme::PAPER,
+        true,
+    );
+    response.on_hover_text(damage_mix_tooltip(ui, filter, values));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(("hero-damage-total", slot)),
+            (damage_total(filter, values), max),
+        )
+    });
 }
 fn unknown_note(ui: &mut Ui) {
     ui.weak(tr(ui, "— = unavailable in replay"));
@@ -1381,66 +1450,72 @@ fn team_damage_mix(ui: &mut Ui, s: &OfflineStats) {
     if !s.evidence.hero_damage {
         return;
     }
+    let mut filter = advanced_ui::CategoryFilter::new(ui, s, "team-damage-mix");
     outline_panel().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(RichText::new(tr(ui, "Team damage composition")).strong());
+        let sums: [[u64; 4]; 2] = std::array::from_fn(|side| {
+            std::array::from_fn(|kind| {
+                s.players[side * 5..side * 5 + 5]
+                    .iter()
+                    .map(|p| damage_values(p)[kind])
+                    .fold(0, u64::saturating_add)
+            })
+        });
+        let width = ui.available_width().max(1.);
+        let columns = advanced_ui::BarColumns::new(
+            width,
+            advanced_ui::bar_value_width(
+                ui,
+                sums.iter()
+                    .map(|a| number_text(a.iter().copied().fold(0, u64::saturating_add))),
+            ),
+            0.,
+            70.,
+        );
+        let labels: Vec<_> = DAMAGE_MIX
+            .iter()
+            .map(|(k, c)| (*k, tr(ui, k).to_owned(), *c))
+            .collect();
+        let badges: Vec<_> = labels
+            .iter()
+            .map(|(k, n, c)| (*k, n.as_str(), *c))
+            .collect();
+        advanced_ui::category_badges(ui, columns, &badges, &mut filter);
         for side in 0..2 {
-            let team = &s.players[side * 5..side * 5 + 5];
-            let sums = [
-                team.iter().map(|p| p.physical).fold(0, u64::saturating_add),
-                team.iter().map(|p| p.magical).fold(0, u64::saturating_add),
-                team.iter().map(|p| p.pure).fold(0, u64::saturating_add),
-                team.iter()
-                    .map(|p| p.other_damage)
-                    .fold(0, u64::saturating_add),
-            ];
-            let total = sums.iter().copied().fold(0, u64::saturating_add);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(70., 19.),
-                    egui::Label::new(
-                        RichText::new(tr(ui, if side == 0 { "Radiant" } else { "Dire" }))
-                            .color(team_color(side * 5)),
-                    ),
-                );
-                let (r, response) = ui.allocate_exact_size(
-                    vec2(ui.available_width().max(1.), 18.),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(r, 3., theme::INK);
-                let mut x = r.left();
-                for (i, color) in [PHYSICAL, MAGICAL, PURE, OTHER].into_iter().enumerate() {
-                    let w = r.width() * (sums[i] as f64 / total.max(1) as f64) as f32;
-                    if w > 0. {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(pos2(x, r.top()), vec2(w, r.height())),
-                            1.,
-                            color,
-                        );
-                        if w > 42. {
-                            ui.painter().text(
-                                pos2(x + w / 2., r.center().y),
-                                Align2::CENTER_CENTER,
-                                format!("{:.0}%", 100. * sums[i] as f64 / total.max(1) as f64),
-                                egui::FontId::monospace(11.),
-                                theme::CANVAS,
-                            );
-                        }
-                        x += w;
-                    }
-                }
-                response.on_hover_text(format!(
-                    "{}: {}\n{}: {}\n{}: {}\n{}: {}",
-                    tr(ui, "Physical"),
-                    number_text(sums[0]),
-                    tr(ui, "Magical"),
-                    number_text(sums[1]),
-                    tr(ui, "Pure"),
-                    number_text(sums[2]),
-                    tr(ui, "Other damage"),
-                    number_text(sums[3])
-                ));
-            });
+            let (row, response) = ui.allocate_exact_size(vec2(width, 21.), egui::Sense::hover());
+            let painter = ui.painter_at(row);
+            let total = damage_total(&filter, sums[side]);
+            advanced_ui::bar_label(
+                &painter,
+                columns.label(row),
+                tr(ui, if side == 0 { "Radiant" } else { "Dire" }),
+                egui::FontId::proportional(12.),
+                team_color(side * 5),
+                false,
+            );
+            paint_damage_mix(
+                ui,
+                &painter,
+                columns.plot(row, 17.),
+                side,
+                sums[side],
+                total,
+                &filter,
+                true,
+            );
+            advanced_ui::bar_label(
+                &painter,
+                columns.value(row),
+                &number_text(total),
+                egui::FontId::monospace(11.),
+                theme::PAPER,
+                true,
+            );
+            response.on_hover_text(damage_mix_tooltip(ui, &filter, sums[side]));
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(("team-damage-total", side)), total));
         }
     });
 }
@@ -1487,19 +1562,31 @@ fn combat(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
         numbers(s, |p| e.hero_healing.then_some(p.hero_healing))
     };
     let building = numbers(s, |p| e.building_damage.then_some(p.building_damage));
-    let max = s.players.iter().map(|p| p.hero_damage).max().unwrap_or(1);
     if mode == 0 {
+        let mut filter = advanced_ui::CategoryFilter::new(ui, s, "hero-damage-mix");
         stats_surface().inner_margin(7.).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (name, c) in [
-                    ("Physical", PHYSICAL),
-                    ("Magical", MAGICAL),
-                    ("Pure", PURE),
-                    ("Other damage", OTHER),
-                ] {
-                    ui.colored_label(c, format!("● {}", tr(ui, name)));
-                }
-            });
+            let labels: Vec<_> = DAMAGE_MIX
+                .iter()
+                .map(|(k, c)| (*k, tr(ui, k).to_owned(), *c))
+                .collect();
+            let badges: Vec<_> = labels
+                .iter()
+                .map(|(k, n, c)| (*k, n.as_str(), *c))
+                .collect();
+            let columns = advanced_ui::BarColumns::new(ui.available_width(), 1., 0., 0.);
+            advanced_ui::category_badges(ui, columns, &badges, &mut filter);
+            let max = s
+                .players
+                .iter()
+                .map(|p| damage_total(&filter, damage_values(p)))
+                .max()
+                .unwrap_or(1);
+            let value_width = advanced_ui::bar_value_width(
+                ui,
+                s.players.iter().map(|p| {
+                    number_text(damage_values(p).into_iter().fold(0, u64::saturating_add))
+                }),
+            );
             data_table(
                 ui,
                 "offline_combat_grid",
@@ -1521,11 +1608,16 @@ fn combat(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
                 |i, col| {
                     if col == 0 {
                         hero_sort(s, i)
+                    } else if col == 8 {
+                        sort_number(
+                            e.hero_damage.then(|| {
+                                damage_total(&filter, damage_values(&s.players[i])) as f64
+                            }),
+                        )
                     } else {
                         sort_number(
-                            [
-                                kills, deaths, assists, dealt, received, healing, building, dealt,
-                            ][col - 1][i],
+                            [kills, deaths, assists, dealt, received, healing, building][col - 1]
+                                [i],
                         )
                     }
                 },
@@ -1538,7 +1630,15 @@ fn combat(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
                     5 => ranked_label(ui, &received, i, integer, RankCue::None),
                     6 => ranked_label(ui, &healing, i, integer, RankCue::Positive),
                     7 => ranked_label(ui, &building, i, integer, RankCue::Positive),
-                    _ => damage_mix(ui, &s.players[i], max, e.hero_damage),
+                    _ => damage_mix(
+                        ui,
+                        &s.players[i],
+                        i,
+                        max,
+                        e.hero_damage,
+                        &filter,
+                        value_width,
+                    ),
                 },
             );
         });
@@ -1739,7 +1839,135 @@ fn economy_series(time: &EconomySample, is_xp: bool, team: usize) -> Option<f64>
         team,
     )
 }
-fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bool) -> Option<f64> {
+/// Draw a compact rank list at the observed clock for every player graph.
+/// Values and series identity travel together while sorting; unknown observations
+/// never become zeroes or fake heroes. Deltas compare adjacent observed ranks.
+fn ranked_graph_tooltip(
+    ui: &Ui,
+    painter: &egui::Painter,
+    outer: egui::Rect,
+    pointer: egui::Pos2,
+    clock: f64,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    team_chart: bool,
+    mut values: Vec<(usize, u64)>,
+) {
+    values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let font = egui::FontId::proportional(11.);
+    let small = egui::FontId::proportional(10.);
+    let muted = theme::PAPER.gamma_multiply(0.65);
+    let layout = |text: String, font: &egui::FontId, color| {
+        painter.layout_no_wrap(text, font.clone(), color)
+    };
+    let delta = |magnitude: u64, positive: bool| {
+        if magnitude == 0 {
+            layout("0".into(), &small, muted)
+        } else if positive {
+            layout(format!("+{}", number_text(magnitude)), &small, RADIANT)
+        } else {
+            layout(format!("-{}", number_text(magnitude)), &small, DIRE)
+        }
+    };
+    let lang = crate::i18n::lang(ui);
+    let mut rows = Vec::with_capacity(values.len());
+    for (rank, &(i, v)) in values.iter().enumerate() {
+        let hero = if team_chart { None } else { s.players[i].hero.as_deref() };
+        let label = if team_chart {
+            lang.text(if i == 0 { "Radiant" } else { "Dire" }).into()
+        } else {
+            hero.map(human_name).unwrap_or_else(|| format!("#{}", i + 1))
+        };
+        let color = if team_chart { team_color(i * 5) } else { COLORS[i] };
+        let previous = rank.checked_sub(1).map(|r| delta(values[r].1 - v, false));
+        let next = values.get(rank + 1).map(|row| delta(v - row.1, true));
+        rows.push((hero, layout(label, &font, color), layout(number_text(v), &font, theme::PAPER), previous, next));
+    }
+    let heading = layout(crate::clock_label(clock), &font, theme::PAPER);
+    let prev_heading = layout("Δ↑".into(), &small, muted);
+    let next_heading = layout("Δ↓".into(), &small, muted);
+    let compact_heading = layout("Δ".into(), &small, muted);
+    let (mut names, mut numbers, mut prev, mut next) = (0_f32, 0_f32, prev_heading.size().x, next_heading.size().x);
+    for (_, name, value, previous, following) in &rows {
+        names = names.max(name.size().x);
+        numbers = numbers.max(value.size().x);
+        if let Some(g) = previous { prev = prev.max(g.size().x); }
+        if let Some(g) = following { next = next.max(g.size().x); }
+    }
+    let icon_width = if team_chart { 0. } else { 20. };
+    let fixed = 14. + icon_width + 8. + numbers;
+    // Show both neighbors when the graph is wide enough. Narrow panels get
+    // the lead to the next rank, with previous-rank gap as last-row fallback.
+    let dual = fixed + names + 8. + prev + 4. + next <= outer.width();
+    let delta_width = if dual { prev + 4. + next } else { prev.max(next) };
+    // Keep numbers and deltas readable, shortening only the hero name on a
+    // very narrow graph. The legend and its hover still show the full name.
+    let max_name = (outer.width() - fixed - 8. - delta_width).max(0.);
+    names = names.min(max_name);
+    for (_, name, _, _, _) in &mut rows {
+        if name.size().x > names {
+            let mut job = (*name.job).clone();
+            job.wrap.max_width = names;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            *name = painter.layout_job(job);
+        }
+    }
+    let size = vec2(
+        (fixed + names + 8. + delta_width)
+            .max(heading.size().x + 14. + delta_width)
+            .min(outer.width()),
+        10. + 13. * (rows.len() + 1) as f32,
+    );
+    let mut at = pointer + vec2(13., 10.);
+    if at.x + size.x > outer.right() { at.x = pointer.x - size.x - 13.; }
+    if at.y + size.y > outer.bottom() { at.y = pointer.y - size.y - 10.; }
+    at.x = at.x.clamp(outer.left(), (outer.right() - size.x).max(outer.left()));
+    at.y = at.y.clamp(outer.top(), (outer.bottom() - size.y).max(outer.top()));
+    let rect = egui::Rect::from_min_size(at, size);
+    painter.rect_filled(rect, 5., Color32::from_rgb(35, 29, 27));
+    painter.rect_stroke(rect, 5., Stroke::new(1_f32, theme::EDGE), egui::StrokeKind::Inside);
+    let left = at.x + 7.;
+    let name_x = left + icon_width;
+    let number_right = name_x + names + 8. + numbers;
+    let next_right = rect.right() - 7.;
+    let prev_right = next_right - next - 4.;
+    let right_aligned = |g: &std::sync::Arc<egui::Galley>, right: f32, y: f32| {
+        painter.galley(pos2(right - g.size().x, y), g.clone(), theme::PAPER);
+    };
+    let top = at.y + 5.;
+    painter.galley(pos2(left, top), heading, theme::PAPER);
+    if dual {
+        right_aligned(&prev_heading, prev_right, top);
+        right_aligned(&next_heading, next_right, top);
+    } else {
+        right_aligned(&compact_heading, next_right, top);
+    }
+    for (i, (hero, name, value, previous, next)) in rows.into_iter().enumerate() {
+        let y = top + (i + 1) as f32 * 13.;
+        if let Some(hero) = hero {
+            if let Some(texture) = icons.get(ui.ctx(), "heroes", hero) {
+                crate::icons::paint_fitted(
+                    painter,
+                    egui::Rect::from_min_size(pos2(left, y + 1.), vec2(17., 10.)),
+                    &texture,
+                    Color32::WHITE,
+                );
+            }
+        }
+        painter.galley(pos2(name_x, y), name, theme::PAPER);
+        right_aligned(&value, number_right, y);
+        if dual {
+            if let Some(g) = previous { right_aligned(&g, prev_right, y); }
+            if let Some(g) = next { right_aligned(&g, next_right, y); }
+        } else if let Some(g) = next.or(previous) {
+            right_aligned(&g, next_right, y);
+        }
+    }
+}
+
+fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bool, icons: &mut dyn Icons) -> Option<f64> {
     ui.label(RichText::new(tr(ui, title)).strong());
     let values = |point: &EconomySample, i: usize| {
         if team_chart {
@@ -1785,6 +2013,8 @@ fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bo
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 4., theme::INK);
     let plot = egui::Rect::from_min_max(outer.min + vec2(36., 9.), outer.max - vec2(20., 25.));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ranked-economy-plot"), plot));
     for k in 0..=4 {
         let t = k as f32 / 4.;
         let y = plot.bottom() - plot.height() * t;
@@ -1856,45 +2086,11 @@ fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bo
             [pos2(x, plot.top()), pos2(x, plot.bottom())],
             Stroke::new(1.0_f32, theme::GOLD),
         );
-        let lang = crate::i18n::lang(ui);
-        let mut text = crate::clock_label(point.clock);
-        for i in 0..n {
-            if let Some(v) = values(point, i) {
-                let label = if team_chart {
-                    lang.text(if i == 0 { "Radiant" } else { "Dire" }).into()
-                } else {
-                    s.players[i]
-                        .hero
-                        .as_deref()
-                        .map(human_name)
-                        .unwrap_or_else(|| format!("#{}", i + 1))
-                };
-                text.push_str(&format!("\n{label}: {}", number_text(v as u64)));
-            }
-        }
         let clicked = response.clicked();
-        let tooltip = painter.layout_no_wrap(text, egui::FontId::proportional(11.), theme::PAPER);
-        let size = tooltip.size() + vec2(14., 10.);
-        let mut at = pointer + vec2(13., 10.);
-        if at.x + size.x > outer.right() {
-            at.x = pointer.x - size.x - 13.;
-        }
-        if at.y + size.y > outer.bottom() {
-            at.y = pointer.y - size.y - 10.;
-        }
-        at.x =
-            at.x.clamp(outer.left(), (outer.right() - size.x).max(outer.left()));
-        at.y =
-            at.y.clamp(outer.top(), (outer.bottom() - size.y).max(outer.top()));
-        let r = egui::Rect::from_min_size(at, size);
-        painter.rect_filled(r, 5., Color32::from_rgb(35, 29, 27));
-        painter.rect_stroke(
-            r,
-            5.,
-            Stroke::new(1_f32, theme::EDGE),
-            egui::StrokeKind::Inside,
+        ranked_graph_tooltip(
+            ui, &painter, outer, pointer, point.clock, s, icons, team_chart,
+            (0..n).filter_map(|i| values(point, i).map(|v| (i, v as u64))).collect(),
         );
-        painter.galley(at + vec2(7., 5.), tooltip, theme::PAPER);
         if clicked {
             return Some(point.clock);
         }
@@ -1939,7 +2135,7 @@ fn economy(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f64> 
                 }
             });
             if graph == 2 {
-                seek = advanced_ui::advancement(ui, s);
+                seek = advanced_ui::advancement(ui, s, icons);
                 return;
             }
             half_panels(ui, |ui, left| {
@@ -1953,6 +2149,7 @@ fn economy(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f64> 
                     },
                     !left,
                     graph == 1,
+                    icons,
                 )
                 .or(seek);
             });
@@ -2137,7 +2334,7 @@ fn casts(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
             CastKind::Purchases
         }
     });
-    ui.horizontal_wrapped(|ui| {
+    crate::review_tabs::row(ui, crate::review_tabs::Level::View, |ui| {
         for k in [CastKind::Abilities, CastKind::Items, CastKind::Purchases] {
             let total = s
                 .players
@@ -2147,19 +2344,22 @@ fn casts(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
                     count_sum(m).saturating_add(u)
                 })
                 .fold(0, u64::saturating_add);
-            let label = format!(
-                "{} {}",
-                tr(ui, k.label()),
-                if k.known(&s.evidence) {
-                    total.to_string()
-                } else {
-                    "–".into()
-                }
-            );
-            ui.selectable_value(&mut kind, k, label);
+            let label = tr(ui, k.label());
+            let count = if k.known(&s.evidence) {
+                total.to_string()
+            } else {
+                "–".into()
+            };
+            let response = crate::review_tabs::counted(ui, crate::review_tabs::Level::View, &mut kind, k, label, Some(&count));
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(("cast-kind-test", k as usize)), response.rect));
+            #[cfg(not(test))]
+            let _ = response;
         }
     });
     ui.data_mut(|d| d.insert_temp(id, kind));
+    #[cfg(test)]
+    ui.data_mut(|d| d.insert_temp(egui::Id::new("cast-current-test"), kind));
     if kind == CastKind::Purchases && s.advanced.purchases.iter().any(|v| !v.is_empty()) {
         let mode = submode(ui, "purchase-mode", &["Timeline", "Totals", "Skill build"]);
         if mode == 0 {
@@ -2211,102 +2411,40 @@ fn casts(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
     });
     unknown_note(ui);
 }
-fn movement(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
+#[path = "movement_map.rs"]
+mod movement_map;
+
+fn movement(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    background: Option<&crate::review_map::MapBackground>,
+    clock: Option<f64>,
+    linked: bool,
+) -> Option<f64> {
     section(
         ui,
         "Movement",
         "Travel distance excludes teleports and recording gaps.",
     );
     let mode = submode(ui, "movement", &["Summary", "Comparison"]);
-    let distance = std::array::from_fn(|i| {
-        let p = &s.players[i];
-        (p.observed_alive_seconds > 0.).then_some(p.observed_distance.max(0.))
-    });
-    let alive = std::array::from_fn(|i| {
-        let p = &s.players[i];
-        (p.observed_alive_seconds > 0.).then_some(p.observed_alive_seconds)
-    });
-    let moving = std::array::from_fn(|i| {
-        let p = &s.players[i];
-        (p.observed_alive_seconds > 0.)
-            .then(|| (p.walking_seconds / p.observed_alive_seconds).clamp(0., 1.) * 100.)
-    });
-    let jumps = numbers(s, |p| {
-        (p.observed_alive_seconds > 0.).then_some(p.discontinuities)
-    });
-    if mode == 0 {
-        stats_surface().inner_margin(7.).show(ui, |ui| {
-            data_table(
-                ui,
-                "offline_movement_grid",
-                &[
-                    "Hero",
-                    "Distance (map units)",
-                    "Alive time",
-                    "Moving share",
-                    "Position jumps",
-                ],
-                &[1.6, 1.3, 1., 1.2, 0.9],
-                565.,
-                10,
-                TableSort::new(1, true),
-                |i, col| {
-                    if col == 0 {
-                        hero_sort(s, i)
-                    } else {
-                        sort_number([distance, alive, moving, jumps][col - 1][i])
-                    }
-                },
-                |ui, i, col| match col {
-                    0 => hero_cell(ui, i, &s.players[i], icons),
-                    1 => ranked_label(ui, &distance, i, integer, RankCue::Descriptive),
-                    2 => ranked_label(ui, &alive, i, crate::clock_label, RankCue::None),
-                    3 => ranked_label(ui, &moving, i, |v| format!("{v:.0}%"), RankCue::Descriptive),
-                    _ => ranked_label(ui, &jumps, i, integer, RankCue::None),
-                },
-            );
-        });
-        unknown_note(ui);
-        return;
-    }
-    if ui.available_width() >= 1050. {
-        ui.columns(3, |cols| {
-            bar_compare(
-                &mut cols[0],
-                s,
-                "Distance (map units)",
-                distance,
-                integer,
-                icons,
-            );
-            bar_compare(
-                &mut cols[1],
-                s,
-                "Moving share",
-                moving,
-                |v| format!("{v:.0}%"),
-                icons,
-            );
-            bar_compare(
-                &mut cols[2],
-                s,
-                "Alive time",
-                alive,
-                crate::clock_label,
-                icons,
-            );
-        });
-    } else {
-        half_panels(ui, |ui, left| {
-            if left {
-                bar_compare(ui, s, "Distance (map units)", distance, integer, icons)
-            } else {
-                bar_compare(ui, s, "Moving share", moving, |v| format!("{v:.0}%"), icons)
-            }
-        });
-        bar_compare(ui, s, "Alive time", alive, crate::clock_label, icons);
-    }
-    unknown_note(ui);
+    movement_map::show(ui, s, icons, background, clock, linked, mode)
+}
+
+/// The same renderer is shared by the desktop and report viewer. Supplying an
+/// archive cursor links map markers and the selected route to the outer timeline.
+/// The outer timeline owns seeking even during a transient missing clock.
+pub fn show_movement_with_map(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    background: Option<&crate::review_map::MapBackground>,
+    clock: Option<f64>,
+) -> Option<f64> {
+    bounded_page(ui, "movement-map-page", |ui| {
+        movement(ui, s, icons, background, clock, true)
+    })
+    .0
 }
 impl ObjectiveKind {
     fn label(self) -> &'static str {
@@ -2625,6 +2763,77 @@ fn objectives(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f6
     unknown_note(ui);
     seek
 }
+// Keep recorded actions legible but lower contrast than authored messages.
+// The replay channel (not string matching) is the authoritative discriminator.
+const CHAT_TEXT_COLOR: Color32 = theme::PAPER;
+const CHAT_ACTION_COLOR: Color32 = Color32::from_rgb(171, 153, 134);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChatRowKind {
+    Typed,
+    Wheel,
+    Emoticon,
+}
+fn chat_row_kind(m: &dk2b_report_types::ReplayChatMessage) -> ChatRowKind {
+    use dk2b_report_types::ReplayChatChannel as Channel;
+    match m.channel {
+        Channel::Wheel if m.wheel_id.is_none() && m.emoticon_id.is_some() => ChatRowKind::Emoticon,
+        Channel::Wheel => ChatRowKind::Wheel,
+        _ => ChatRowKind::Typed,
+    }
+}
+fn chat_action_caption(
+    m: &dk2b_report_types::ReplayChatMessage,
+    wheel_label: &str,
+    emoticon_label: &str,
+    hero_label: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(id) = m.wheel_id {
+        parts.push(format!("{wheel_label} #{id}"));
+    }
+    if let Some(id) = m.emoticon_id {
+        parts.push(format!("{emoticon_label} #{id}"));
+    }
+    if parts.is_empty() {
+        // Legacy/incomplete action: never invent the underlying phrase.
+        parts.push(wheel_label.to_owned());
+    }
+    if let Some(hero) = m.wheel_hero.as_deref() {
+        parts.push(format!("{hero_label}: {}", human_name(hero)));
+    }
+    if let Some(text) = m.text.as_deref().filter(|s| !s.trim().is_empty()) {
+        // A recorded wheel phrase remains an action even when text is present.
+        parts.push(text.to_owned());
+    }
+    parts.join(" · ")
+}
+fn paint_chat_action_icon(ui: &mut Ui, kind: ChatRowKind, description: &str) {
+    let (r, response) = ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
+    let p = ui.painter();
+    let c = r.center();
+    let pen = Stroke::new(1.15_f32, CHAT_ACTION_COLOR);
+    p.circle_stroke(c, 5.4, pen);
+    match kind {
+        ChatRowKind::Wheel => {
+            // Small radial selector: no font dependency or invented game icon.
+            p.circle_filled(c, 1.5, CHAT_ACTION_COLOR);
+            for d in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
+                p.line_segment([c + d * 2.7, c + d * 5.3], pen);
+            }
+        }
+        ChatRowKind::Emoticon => {
+            for x in [-1.8, 1.8] {
+                p.circle_filled(c + vec2(x, -1.5), 0.7, CHAT_ACTION_COLOR);
+            }
+            p.line_segment([c + vec2(-2.4, 1.0), c + vec2(0., 2.7)], pen);
+            p.line_segment([c + vec2(0., 2.7), c + vec2(2.4, 1.0)], pen);
+        }
+        ChatRowKind::Typed => {}
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, description));
+    response.on_hover_text(description);
+}
 /// Actual match chat captured from the replay, distinct from Buddy's AI conversation.
 pub fn show_chat(
     ui: &mut Ui,
@@ -2642,12 +2851,18 @@ fn show_chat_body(
     section(ui, "Chat", "Player messages recorded in the replay.");
     let filter_id = ui.id().with("game-chat-filter");
     let mut filter = ui.data(|d| d.get_temp::<usize>(filter_id)).unwrap_or(0);
-    ui.horizontal(|ui| {
+    crate::review_tabs::row(ui, crate::review_tabs::Level::Filter, |ui| {
         for (i, label) in ["All messages", "All chat", "Team chat", "Chat Wheel"]
             .into_iter()
             .enumerate()
         {
-            ui.selectable_value(&mut filter, i, tr(ui, label));
+            let response = crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut filter, i, tr(ui, label));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(("game-chat-filter-test", i)), response.rect)
+            });
+            #[cfg(not(test))]
+            let _ = response;
         }
         ui.weak(format!("{}", chat.messages.len()));
     });
@@ -2676,21 +2891,34 @@ fn show_chat_body(
             .show(ui, |ui| {
                 for (i, m) in rows.iter().enumerate() {
                     ui.push_id(i, |ui| {
+                        let kind = chat_row_kind(m);
+                        let is_action = kind != ChatRowKind::Typed;
+                        let compact = ui.available_width() < 500.;
                         let color = match m.team {
                             Some(2) => RADIANT,
                             Some(3) => DIRE,
                             _ => theme::PAPER,
                         };
                         ui.horizontal(|ui| {
+                            if compact {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                            }
+                            let row_h = if is_action { 21. } else { 25. };
                             ui.allocate_ui_with_layout(
-                                vec2(53., 25.),
+                                vec2(if compact { 44. } else { 53. }, row_h),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     if let Some(clock) = m.clock {
-                                        if time_link(ui, clock)
-                                            .on_hover_text(tr(ui, "Inspect this moment"))
-                                            .clicked()
-                                        {
+                                        let response = time_link(ui, clock)
+                                            .on_hover_text(tr(ui, "Inspect this moment"));
+                                        #[cfg(test)]
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                egui::Id::new(("game-chat-time-test", i)),
+                                                response.rect,
+                                            )
+                                        });
+                                        if response.clicked() {
                                             seek = Some(clock);
                                         }
                                     } else {
@@ -2698,8 +2926,10 @@ fn show_chat_body(
                                     }
                                 },
                             );
-                            let (r, response) =
-                                ui.allocate_exact_size(vec2(31., 23.), egui::Sense::hover());
+                            let (r, response) = ui.allocate_exact_size(
+                                vec2(if compact { 25. } else { 31. }, row_h - 2.),
+                                egui::Sense::hover(),
+                            );
                             if let Some(hero) = m.hero.as_deref() {
                                 if let Some(t) = icons.get(ui.ctx(), "heroes", hero) {
                                     crate::icons::paint_fitted(ui.painter(), r, &t, Color32::WHITE);
@@ -2710,15 +2940,18 @@ fn show_chat_body(
                                 Channel::All => "ALL",
                                 Channel::Allies => "TEAM",
                                 Channel::PostGame => "POST",
+                                Channel::Wheel if kind == ChatRowKind::Emoticon => "EMOTE",
                                 Channel::Wheel => "WHEEL",
                             };
                             ui.add_sized(
-                                vec2(49., 23.),
-                                egui::Label::new(
-                                    RichText::new(channel)
-                                        .small()
-                                        .color(theme::PAPER.gamma_multiply(0.7)),
-                                )
+                                vec2(if compact { 40. } else { 49. }, row_h - 2.),
+                                egui::Label::new(RichText::new(channel).small().color(
+                                    if is_action {
+                                        CHAT_ACTION_COLOR
+                                    } else {
+                                        theme::PAPER.gamma_multiply(0.8)
+                                    },
+                                ))
                                 .halign(egui::Align::Min),
                             );
                             let name = m
@@ -2727,28 +2960,52 @@ fn show_chat_body(
                                 .or_else(|| m.hero.as_deref().map(human_name))
                                 .or_else(|| m.player_id.map(|i| format!("#{}", i + 1)))
                                 .unwrap_or_else(|| "–".into());
-                            let width = (ui.available_width() * 0.22).clamp(100., 235.);
+                            let width = (ui.available_width() * if compact { 0.29 } else { 0.22 })
+                                .clamp(if compact { 56. } else { 100. }, 235.);
                             ui.allocate_ui_with_layout(
-                                vec2(width, 23.),
+                                vec2(width, row_h - 2.),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.set_width(width);
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&name).color(color).strong(),
-                                        )
+                                        egui::Label::new(if is_action {
+                                            RichText::new(&name).color(color).size(12.)
+                                        } else {
+                                            RichText::new(&name).color(color).strong()
+                                        })
                                         .truncate()
                                         .halign(egui::Align::Min),
                                     )
                                     .on_hover_text(&name);
                                 },
                             );
-                            let message = m.text.clone().unwrap_or_else(|| {
-                                m.wheel_id
-                                    .map(|id| format!("{} #{id}", tr(ui, "Chat Wheel")))
-                                    .unwrap_or_else(|| tr(ui, "Chat Wheel").into())
-                            });
-                            ui.add(egui::Label::new(message).wrap());
+                            if is_action {
+                                let caption = chat_action_caption(
+                                    m,
+                                    tr(ui, "Chat Wheel"),
+                                    tr(ui, "Emoticon"),
+                                    tr(ui, "Hero"),
+                                );
+                                paint_chat_action_icon(ui, kind, &caption);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&caption).size(12.).color(CHAT_ACTION_COLOR),
+                                    )
+                                    .wrap(),
+                                )
+                                .on_hover_text(caption);
+                            } else {
+                                // A player literally typing 'Chat Wheel #76' is still
+                                // a typed message, not a wheel action.
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(m.text.as_deref().unwrap_or("-"))
+                                            .color(CHAT_TEXT_COLOR)
+                                            .size(14.),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         });
                     });
                 }
@@ -2782,7 +3039,7 @@ pub fn show(ui: &mut Ui, tab: Tab, stats: &OfflineStats, icons: &mut dyn Icons) 
         Tab::Control => control(ui, stats, icons),
         Tab::Economy => seek = economy(ui, stats, icons),
         Tab::Casts => casts(ui, stats, icons),
-        Tab::Movement => movement(ui, stats, icons),
+        Tab::Movement => seek = movement(ui, stats, icons, None, None, false),
         Tab::Objectives => seek = objectives(ui, stats, icons),
         Tab::Laning => seek = advanced_ui::laning(ui, stats, icons),
         Tab::Teamfights => seek = advanced_ui::teamfights(ui, stats, icons, None),
@@ -2815,6 +3072,287 @@ mod tests {
     impl Icons for NoIcons {
         fn get(&mut self, _: &egui::Context, _: &str, _: &str) -> Option<egui::TextureHandle> {
             None
+        }
+    }
+    fn chat_fixture() -> dk2b_report_types::ReplayChat {
+        use dk2b_report_types::{ReplayChat, ReplayChatChannel as Channel, ReplayChatMessage};
+        let typed = ReplayChatMessage {
+            clock: Some(10.),
+            player_id: Some(0),
+            nickname: Some("Radiant player".into()),
+            hero: Some("npc_dota_hero_axe".into()),
+            team: Some(2),
+            channel: Channel::All,
+            text: Some("Chat Wheel #76".into()),
+            wheel_id: None,
+            wheel_hero: None,
+            emoticon_id: None,
+        };
+        let team = ReplayChatMessage {
+            clock: Some(20.),
+            player_id: Some(5),
+            nickname: Some("Dire player".into()),
+            hero: Some("npc_dota_hero_sniper".into()),
+            team: Some(3),
+            channel: Channel::Allies,
+            text: Some("Team typed message".into()),
+            ..typed.clone()
+        };
+        let post = ReplayChatMessage {
+            clock: Some(30.),
+            channel: Channel::PostGame,
+            text: Some("Post typed message".into()),
+            ..typed.clone()
+        };
+        let wheel = ReplayChatMessage {
+            clock: Some(76.),
+            channel: Channel::Wheel,
+            text: None,
+            wheel_id: Some(76),
+            ..typed.clone()
+        };
+        let emote = ReplayChatMessage {
+            clock: Some(88.),
+            channel: Channel::Wheel,
+            text: None,
+            emoticon_id: Some(8),
+            ..team.clone()
+        };
+        let observed = ReplayChatMessage {
+            clock: Some(90.),
+            channel: Channel::Wheel,
+            text: Some("Recorded cue".into()),
+            wheel_id: Some(5),
+            wheel_hero: Some("npc_dota_hero_axe".into()),
+            emoticon_id: Some(9),
+            ..team.clone()
+        };
+        ReplayChat {
+            messages: vec![typed, team, post, wheel, emote, observed],
+            truncated: false,
+        }
+    }
+    fn chat_text_shapes(output: &egui::FullOutput) -> Vec<(String, Color32, f32)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    return None;
+                };
+                let format = &t.galley.job.sections.first()?.format;
+                let color =
+                    t.override_text_color
+                        .unwrap_or(if format.color == Color32::PLACEHOLDER {
+                            t.fallback_color
+                        } else {
+                            format.color
+                        });
+                Some((t.galley.job.text.clone(), color, format.font_id.size))
+            })
+            .collect()
+    }
+    #[test]
+    fn match_chat_renderer_distinguishes_authored_text_from_game_actions() {
+        let chat = chat_fixture();
+        assert!(chat.validate());
+        assert_eq!(chat_row_kind(&chat.messages[0]), ChatRowKind::Typed);
+        assert_eq!(chat_row_kind(&chat.messages[3]), ChatRowKind::Wheel);
+        assert_eq!(chat_row_kind(&chat.messages[4]), ChatRowKind::Emoticon);
+        assert_eq!(chat_row_kind(&chat.messages[5]), ChatRowKind::Wheel);
+        for width in [390., 1000.] {
+            let ctx = egui::Context::default();
+            let mut icons = NoIcons;
+            let render = ctx.run(input(width, 500., vec![]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_chat(ui, &chat, &mut icons);
+                });
+            });
+            let labels = chat_text_shapes(&render);
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, size)| text == "Chat Wheel #76"
+                        && *color == CHAT_TEXT_COLOR
+                        && *size == 14.),
+                "typed lookalike not rendered as typed: {labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, size)| text == "Chat Wheel #76"
+                        && *color == CHAT_ACTION_COLOR
+                        && *size == 12.),
+                "wheel not rendered as muted action: {labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, _)| text == "Emoticon #8" && *color == CHAT_ACTION_COLOR)
+            );
+            let observed = labels
+                .iter()
+                .find(|(text, _, _)| text.starts_with("Chat Wheel #5"))
+                .expect("observed action");
+            assert!(
+                observed.0.contains("Emoticon #9")
+                    && observed.0.contains("Axe")
+                    && observed.0.contains("Recorded cue")
+            );
+            assert_eq!(observed.1, CHAT_ACTION_COLOR);
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, _)| text.contains("Radiant") && *color == RADIANT)
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, _)| text.contains("Dire") && *color == DIRE)
+            );
+            let action_outlines = render.shapes.iter().filter(|shape|
+                matches!(&shape.shape, egui::Shape::Circle(c) if c.stroke.color==CHAT_ACTION_COLOR && (c.radius-5.4).abs()<0.01)).count();
+            assert_eq!(
+                action_outlines, 3,
+                "each recorded action has an icon, typed messages do not"
+            );
+        }
+    }
+    #[test]
+    fn match_chat_renderer_filters_and_timestamp_seek_remain_interactive() {
+        let chat = chat_fixture();
+        let ctx = egui::Context::default();
+        let mut icons = NoIcons;
+        let mut render = |events| {
+            let mut seek = None;
+            let out = ctx.run(input(700., 500., events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    seek = show_chat(ui, &chat, &mut icons);
+                });
+            });
+            (chat_text_shapes(&out), seek)
+        };
+        let _ = render(vec![]);
+        let _ = render(vec![]);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let filter = |idx| {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("game-chat-filter-test", idx))))
+                .unwrap()
+                .center()
+        };
+        let pos = filter(3usize);
+        let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let _ = render(vec![press(pos, false)]);
+        let (wheel, _) = render(vec![]);
+        assert!(wheel.iter().any(|(text, _, _)| text == "Emoticon #8"));
+        assert!(
+            !wheel
+                .iter()
+                .any(|(text, _, _)| text == "Team typed message" || text == "Post typed message")
+        );
+        assert!(
+            !wheel
+                .iter()
+                .any(|(text, color, _)| text == "Chat Wheel #76" && *color == CHAT_TEXT_COLOR)
+        );
+        let pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("game-chat-time-test", 0usize))))
+            .unwrap()
+            .center();
+        let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let (_, seek) = render(vec![press(pos, false)]);
+        assert_eq!(seek, Some(76.));
+        let pos = filter(2usize);
+        let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let _ = render(vec![press(pos, false)]);
+        let (team, _) = render(vec![]);
+        assert!(
+            team.iter()
+                .any(|(text, color, _)| text == "Team typed message" && *color == CHAT_TEXT_COLOR)
+        );
+        assert!(
+            !team
+                .iter()
+                .any(|(text, _, _)| text == "Emoticon #8" || text == "Post typed message")
+        );
+    }
+    struct TestGraphIcons {
+        texture: Option<egui::TextureHandle>,
+        requested: Vec<String>,
+    }
+    impl Icons for TestGraphIcons {
+        fn get(&mut self, ctx: &egui::Context, kind: &str, name: &str) -> Option<egui::TextureHandle> {
+            assert_eq!(kind, "heroes");
+            self.requested.push(name.to_owned());
+            self.texture.get_or_insert_with(|| ctx.load_texture(
+                "synthetic graph icon", egui::ColorImage::filled([12, 7], Color32::WHITE),
+                egui::TextureOptions::NEAREST,
+            ));
+            self.texture.clone()
+        }
+    }
+    #[test]
+    fn economy_and_progress_hover_render_ranked_observations_and_real_icon_requests() {
+        let mut s = OfflineStats::default();
+        let heroes = ["axe", "lina", "sven", "tiny", "puck"];
+        for (i, hero) in heroes.into_iter().enumerate() {
+            s.players[i].hero = Some(format!("npc_dota_hero_{hero}"));
+        }
+        let scores = [Some(100), Some(500), Some(500), Some(200), None, None, None, None, None, None];
+        for clock in [0., 60.] {
+            s.economy.push(EconomySample { clock, net_worth: scores, total_xp: scores });
+            let mut progress = crate::advanced_stats::Progress { clock, ..Default::default() };
+            for (player, score) in progress.players.iter_mut().zip(scores) {
+                player.level = score;
+            }
+            s.advanced.progress.push(progress);
+        }
+        for progress in [false, true] {
+            let ctx = egui::Context::default();
+            let mut icons = TestGraphIcons { texture: None, requested: Vec::new() };
+            let graph_id = egui::Id::new(if progress { "ranked-progress-plot" } else { "ranked-economy-plot" });
+            let mut draw = |events| {
+                ctx.run(input(1000., 420., events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if progress {
+                            advanced_ui::advancement(ui, &s, &mut icons);
+                        } else {
+                            chart(ui, &s, "Net worth", false, false, &mut icons);
+                        }
+                    });
+                })
+            };
+            draw(vec![]);
+            let plot = ctx.data(|d| d.get_temp::<egui::Rect>(graph_id)).unwrap();
+            let output = draw(vec![egui::Event::PointerMoved(plot.center())]);
+            let names: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if ["Axe", "Lina", "Sven", "Tiny", "Puck"].contains(&t.galley.job.text.as_str()) => {
+                    Some((t.galley.job.text.as_str(), t.pos.y))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(names.iter().map(|n| n.0).collect::<Vec<_>>(), ["Lina", "Sven", "Tiny", "Axe"]);
+            assert!(names.windows(2).all(|n| n[0].1 < n[1].1));
+            for (label, expected_color) in [("+300", RADIANT), ("-300", DIRE), ("+100", RADIANT), ("-100", DIRE), ("0", theme::PAPER.gamma_multiply(0.65))] {
+                assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => t.galley.job.text == label
+                        && t.galley.job.sections.iter().any(|s| s.format.color == expected_color),
+                    _ => false,
+                }), "missing {label} / {expected_color:?}, progress={progress}");
+            }
+            assert_eq!(icons.requested, [
+                "npc_dota_hero_lina","npc_dota_hero_sven","npc_dota_hero_tiny","npc_dota_hero_axe",
+            ]);
+            let icon_id = icons.texture.as_ref().unwrap().id();
+            assert_eq!(output.shapes.iter().filter(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => mesh.texture_id == icon_id,
+                _ => false,
+            }).count(), 4);
         }
     }
     fn frame(x: f64, net_worth: u64) -> Value {
@@ -3096,6 +3634,110 @@ mod tests {
         assert!(cards[4].top() < cards[0].top());
         assert!(cards[9].bottom() <= cards[0].top());
     }
+    #[test]
+    fn review_navigation_is_responsive_and_keeps_counted_subviews_interactive() {
+        // Drive the public rendering entry points with deliberately synthetic data.
+        let mut s = stats();
+        s.evidence.ability_casts = true;
+        s.evidence.item_uses = true;
+        s.evidence.purchases = true;
+        for player in &mut s.players {
+            player.ability_casts.clear();
+            player.item_uses.clear();
+            player.purchases.clear();
+            player.unnamed_ability_casts = 0;
+            player.unnamed_item_uses = 0;
+            player.unnamed_purchases = 0;
+        }
+        s.players[0].ability_casts.insert("sniper_assassinate".into(), 2117);
+        s.players[0].item_uses.insert("item_blink".into(), 416);
+        s.players[0].purchases.insert("item_tango".into(), 284);
+        s.advanced.upgrades[0].push(crate::advanced_stats::TimedIcon {
+            clock: 12., name: "sniper_assassinate".into(), level: Some(1),
+        });
+        s.advanced.purchases[0].push(crate::advanced_stats::TimedIcon {
+            clock: 20., name: "item_blink".into(), level: None,
+        });
+        fn append_text(shape: &egui::epaint::Shape, text: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(t) => { text.push_str(t.galley.text()); text.push('\n'); }
+                egui::epaint::Shape::Vec(shapes) => for shape in shapes { append_text(shape, text); },
+                _ => {}
+            }
+        }
+        for width in [600., 1180.] {
+            let ctx = egui::Context::default();
+            ctx.style_mut(theme::theme);
+            let mut fonts = egui::FontDefinitions::default();
+            // The portable crate intentionally disables egui's default fonts.
+            // Use the same bundled body fallback as the actual desktop app,
+            // so measured text widths are real on every test platform.
+            fonts.font_data.insert(
+                "review-test-body".into(),
+                egui::FontData::from_static(include_bytes!("../../app/assets/noto-sans-jp/NotoSansJP-Regular.otf")).into(),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().insert(0, "review-test-body".into());
+            }
+            theme::add_display_font(&mut fonts);
+            crate::phosphor::install(&mut fonts);
+            ctx.set_fonts(fonts);
+            let mut icons = NoIcons;
+            let selected = egui::Id::new("review-tab-selected-test");
+            let mut render = |events, chat_available| {
+                ctx.run(input(width, 650., events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let tab = tabs_with_chat(ui, "synthetic-match", chat_available);
+                        ui.data_mut(|d| d.insert_temp(selected, tab));
+                        show(ui, tab, &s, &mut icons);
+                    });
+                })
+            };
+            let _ = render(vec![], true);
+            let _ = render(vec![], true);
+            let rect = |key| ctx.data(|d| d.get_temp::<egui::Rect>(key)).expect("rendered tab");
+            let main = |tab| rect(egui::Id::new(("review-main-tab-test", tab)));
+            let main_rects: Vec<_> = Tab::ALL.into_iter().chain(Some(Tab::Chat)).map(main).collect();
+            for r in &main_rects {
+                assert!(r.left() >= 0. && r.right() <= width + 1., "clipped tab: {r:?}");
+                assert!(r.width() > 30., "tab text must have a real font: {r:?}");
+            }
+            for (i, a) in main_rects.iter().enumerate() {
+                assert!(main_rects.iter().skip(i+1).all(|b| !a.intersects(*b)), "overlap: {main_rects:?}");
+            }
+            let events = |r: egui::Rect, pressed| vec![egui::Event::PointerMoved(r.center()), egui::Event::PointerButton {
+                pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }];
+            let tab = main(Tab::Casts);
+            let _ = render(events(tab, true), true);
+            let _ = render(events(tab, false), true);
+            let output = render(vec![], true);
+            assert_eq!(ctx.data(|d| d.get_temp::<Tab>(selected)), Some(Tab::Casts));
+            let mut text = String::new();
+            for shape in &output.shapes { append_text(&shape.shape, &mut text); }
+            for count in ["2117", "416", "284"] { assert!(text.contains(count), "missing count {count}: {text}"); }
+            let kind_rect = |kind: CastKind| rect(egui::Id::new(("cast-kind-test", kind as usize)));
+            let item = kind_rect(CastKind::Items);
+            let _ = render(events(item, true), true);
+            let _ = render(events(item, false), true);
+            assert_eq!(ctx.data(|d| d.get_temp::<CastKind>(egui::Id::new("cast-current-test"))), Some(CastKind::Items));
+            let ability = kind_rect(CastKind::Abilities);
+            let _ = render(events(ability, true), true);
+            let _ = render(events(ability, false), true);
+            let _ = render(vec![], true);
+            let build = rect(egui::Id::new(("submode-test", "ability-mode", 1usize)));
+            let _ = render(events(build, true), true);
+            let _ = render(events(build, false), true);
+            assert_eq!(ctx.data(|d| d.get_temp::<usize>(egui::Id::new(("submode-current-test", "ability-mode")))), Some(1));
+            let chat = main(Tab::Chat);
+            let _ = render(events(chat, true), true);
+            let _ = render(events(chat, false), true);
+            assert_eq!(ctx.data(|d| d.get_temp::<Tab>(selected)), Some(Tab::Chat));
+            let _ = render(vec![], false);
+            assert_eq!(ctx.data(|d| d.get_temp::<Tab>(selected)), Some(Tab::Overview));
+        }
+    }
+
     #[test]
     fn compact_tabs_measure_in_standard_viewport() {
         let mut s = stats();
