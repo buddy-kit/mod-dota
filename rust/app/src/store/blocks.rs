@@ -179,9 +179,50 @@ pub fn stored_bytes(db: &Connection, id: i64) -> Result<u64> {
         (SELECT COALESCE(SUM(octet_length(raw_json)),0) FROM main.gsi_packets WHERE match_id=?1 AND block_id IS NULL)
         +(SELECT COALESCE(SUM(octet_length(data)),0) FROM main.gsi_packet_blocks WHERE match_id=?1)",[id],|r|r.get(0))?)
 }
+/// Match-owned stored recording payload, including imported replay enrichment.
+/// Counts actual stored bytes, not the original external .dem file, derived
+/// review caches, SQLite page overhead, or expanded transport archive size.
+pub fn recording_bytes(db: &Connection, id: i64) -> Result<u64> {
+    let mut total = stored_bytes(db, id)?;
+    for (table, column) in [
+        ("match_offline_replay", "body"),
+        ("match_offline_replay_blocks", "body"),
+        ("teammate_changes", "body"),
+        ("match_references", "bundle"),
+    ] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
+            [table], |r| r.get(0),
+        )?;
+        if exists {
+            // Names are static above, never supplied by a user or packet.
+            let query = format!("SELECT COALESCE(SUM(octet_length({column})),0) FROM main.{table} WHERE match_id=?1");
+            let bytes: u64 = db.query_row(&query, [id], |r| r.get(0))?;
+            total = total.saturating_add(bytes);
+        }
+    }
+    Ok(total)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recording_bytes_includes_enrichment_and_legacy_schema_without_external_file_size() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE gsi_packets(match_id INTEGER,raw_json TEXT);
+            INSERT INTO gsi_packets VALUES(1,'abc'),(2,'other');")?;
+        assert_eq!(recording_bytes(&db, 1)?, 3);
+        db.execute_batch("CREATE TABLE match_offline_replay(match_id INTEGER,file_size INTEGER,body TEXT);
+            INSERT INTO match_offline_replay VALUES(1,1000000000,'ab'),(2,1000000000,'other');
+            CREATE TABLE match_offline_replay_blocks(match_id INTEGER,body BLOB);
+            INSERT INTO match_offline_replay_blocks VALUES(1,x'001122'),(1,x'3344'),(2,x'ffffffff');
+            CREATE TABLE teammate_changes(match_id INTEGER,body TEXT);
+            INSERT INTO teammate_changes VALUES(1,'abcd');
+            CREATE TABLE match_references(match_id INTEGER,bundle TEXT);
+            INSERT INTO match_references VALUES(1,'xyz');")?;
+        assert_eq!(recording_bytes(&db, 1)?, 17);
+        Ok(())
+    }
     #[test]
     fn atomic_lossless_replay_and_legacy_rows() -> Result<()> {
         let db = Connection::open_in_memory()?;

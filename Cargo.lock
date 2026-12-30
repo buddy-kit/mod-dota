@@ -1188,6 +1188,7 @@ dependencies = [
  "dk2b-report-wire",
  "dota-review",
  "eframe",
+ "flate2",
  "fs2",
  "futures-util",
  "global-hotkey",

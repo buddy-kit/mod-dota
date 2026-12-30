@@ -14,21 +14,31 @@ pub(crate) fn export(
     comment: &str,
     include_chat: bool,
 ) -> Result<Report> {
-    export_impl(path, match_id, cursor, id, comment, include_chat, false)
+    export_impl(path, match_id, cursor, id, comment, include_chat, false, None)
 }
 
 /// Buddy friend shares contain one selected game's recording, not a diagnostic
 /// report's private AI conversation, notes, recommendations or identity data.
+#[cfg(test)]
 pub(crate) fn export_for_share(path: &Path, match_id: i64, cursor: ReviewCursor) -> Result<Report> {
-    export_impl(
-        path,
-        match_id,
-        cursor,
-        &uuid::Uuid::new_v4().to_string(),
-        "",
-        false,
-        true,
-    )
+    Ok(export_for_share_with_preview(path, match_id, cursor)?.0)
+}
+
+/// The exact same frozen WAL view supplies both the full sanitized report and
+/// the lightweight preview, avoiding another parse of every enriched packet.
+pub(crate) fn export_for_share_with_preview(
+    path: &Path, match_id: i64, cursor: ReviewCursor,
+) -> Result<(Report, Vec<buddy_plugin_api::share::Series>, u64)> {
+    let mut metrics = ShareMetrics::default();
+    let report = export_impl(path, match_id, cursor,
+        &uuid::Uuid::new_v4().to_string(), "", false, true, Some(&mut metrics))?;
+    Ok((report, metrics.preview.finish(), metrics.source_bytes))
+}
+
+#[derive(Default)]
+struct ShareMetrics {
+    preview: crate::shared_match::PreviewSeries,
+    source_bytes: u64,
 }
 
 fn export_impl(
@@ -39,6 +49,7 @@ fn export_impl(
     comment: &str,
     include_chat: bool,
     share_only: bool,
+    mut metrics: Option<&mut ShareMetrics>,
 ) -> Result<Report> {
     let comment = comment.trim();
     ensure!(
@@ -76,6 +87,9 @@ fn export_impl(
             })
         },
     )?;
+    if let Some(metrics) = metrics.as_deref_mut() {
+        metrics.source_bytes = crate::store::blocks::recording_bytes(&db, match_id)?;
+    }
     let mut combat = crate::kill_events::history(&db, match_id)?;
     let offline = crate::store::offline_replay::ExportReplay::load(&db, match_id)?;
     if let Some(replay) = offline.as_ref() {
@@ -108,7 +122,7 @@ fn export_impl(
             packet_id: cursor.packet_id,
             requested_clock: cursor.requested_clock,
         },
-        packets: packets(&db, match_id, &hero, offline.as_ref())?,
+        packets: packets(&db, match_id, &hero, offline.as_ref(), share_only, metrics.map(|m| &mut m.preview))?,
         plans: if share_only {
             Vec::new()
         } else {
@@ -132,13 +146,8 @@ fn export_impl(
     };
     db.commit()?;
     if share_only {
-        // Scrub nested auth and routing/account identifiers, not merely the
-        // top-level token. Public game data and match-local positions remain.
-        for packet in &mut report.packets {
-            let mut data = packet.state()?;
-            scrub_share_value(&mut data);
-            packet.raw = RawValue::from_string(serde_json::to_string(&data)?)?;
-        }
+        // Packets were scrubbed immediately after enrichment; the rest of the
+        // report needs the same recursive privacy filtering.
         for peer in &mut report.teammates {
             scrub_share_value(&mut peer.state);
             peer.nickname = peer.peer.replace("peer-", "Participant ");
@@ -227,20 +236,37 @@ fn packets(
     id: i64,
     hero: &str,
     offline: Option<&crate::store::offline_replay::ExportReplay>,
+    share_only: bool,
+    mut preview: Option<&mut crate::shared_match::PreviewSeries>,
 ) -> Result<Vec<Packet>> {
-    let mut q = db.prepare(
+    // The full recursive scrub removes all auth keys after enrichment. Avoid
+    // SQLite's separate JSON parse on the share path (diagnostics unchanged).
+    let query = if share_only {
+        "SELECT id,session_id,received_at,game_clock,raw_json FROM gsi_packets_read WHERE match_id=?1 ORDER BY id"
+    } else {
         "SELECT id,session_id,received_at,game_clock,
          json_remove(raw_json,'$.auth','$.previously.auth','$.added.auth','$.removed.auth')
-         FROM gsi_packets_read WHERE match_id=?1 ORDER BY id",
-    )?;
+         FROM gsi_packets_read WHERE match_id=?1 ORDER BY id"
+    };
+    let mut q = db.prepare(query)?;
     let mut rows = q.query([id])?;
     let mut packets = Vec::new();
     while let Some(row) = rows.next()? {
         let clock = row.get(3)?;
         let mut raw: String = row.get(4)?;
-        if let Some(replay) = offline {
+        if offline.is_some() || share_only {
             let mut data = serde_json::from_str(&raw)?;
-            replay.enrich(&mut data, clock, hero);
+            if let Some(replay) = offline {
+                replay.enrich(&mut data, clock, hero);
+            }
+            if share_only {
+                // The exact same recursive scrub and pseudonymization as before,
+                // after enrichment, before preview extraction or serialization.
+                scrub_share_value(&mut data);
+            }
+            if let Some(preview) = preview.as_deref_mut() {
+                preview.observe(clock, &data);
+            }
             raw = serde_json::to_string(&data)?;
         }
         packets.push(Packet {

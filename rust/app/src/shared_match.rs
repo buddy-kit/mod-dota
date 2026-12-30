@@ -173,75 +173,53 @@ fn field(label: &str, value: &str, tooltip: &str, icon_png: Option<Vec<u8>>) -> 
 // Use only measured observations. Time is elapsed from the first observed
 // game-clock value (also supports pre-game negative clock values). The host's
 // native viewer --buddy-share-at uses this same origin.
-fn preview_series(report: &Report) -> Vec<Series> {
-    fn measured(v: &Value) -> Option<i32> {
-        let value = v.as_u64().or_else(|| v.as_str()?.parse().ok())?;
-        i32::try_from(value).ok()
-    }
-    fn points(data: BTreeMap<u32, i32>) -> Vec<(u32, i32)> {
-        let data: Vec<_> = data.into_iter().collect();
-        if data.len() <= 64 {
-            return data;
+/// Extract only preview scalars while the source packet is already being
+/// decoded for the full, separately downloadable report. No raw frame is kept.
+#[derive(Default)]
+pub(crate) struct PreviewSeries {
+    first: Option<i64>,
+    gpm: BTreeMap<i64, i32>,
+    xpm: BTreeMap<i64, i32>,
+    kills: BTreeMap<i64, i32>,
+}
+impl PreviewSeries {
+    pub(crate) fn observe(&mut self, clock: Option<f64>, raw: &Value) {
+        fn measured(v: &Value) -> Option<i32> {
+            let value = v.as_u64().or_else(|| v.as_str()?.parse().ok())?;
+            i32::try_from(value).ok()
         }
-        (0..64).map(|i| data[i * (data.len() - 1) / 63]).collect()
-    }
-    let Some(first) = report
-        .packets
-        .iter()
-        .filter_map(|p| p.clock)
-        .min_by(f64::total_cmp)
-    else {
-        return Vec::new();
-    };
-    let mut gpm = BTreeMap::new();
-    let mut xpm = BTreeMap::new();
-    let mut kills = BTreeMap::new();
-    for p in &report.packets {
-        let Some(t) = p.clock.filter(|v| v.is_finite()) else {
-            continue;
-        };
-        let millis = ((t - first) * 1000.).round();
-        if !(0. ..=f64::from(u32::MAX)).contains(&millis) {
-            continue;
-        }
-        let Ok(raw) = p.state() else {
-            continue;
-        };
-        let stamp = millis as u32;
+        // Bound exactly as the eventual recording validator does.
+        let Some(t) = clock.filter(|t| (-1800. ..=24000.).contains(t)) else { return; };
+        let stamp = (t * 1000.).round() as i64;
+        self.first = Some(self.first.map_or(stamp, |first| first.min(stamp)));
         let player = &raw["player"];
         if t >= 30. {
-            if let Some(v) = measured(&player["gpm"]) {
-                gpm.insert(stamp, v);
-            }
-            if let Some(v) = measured(&player["xpm"]) {
-                xpm.insert(stamp, v);
-            }
+            if let Some(v) = measured(&player["gpm"]) { self.gpm.insert(stamp, v); }
+            if let Some(v) = measured(&player["xpm"]) { self.xpm.insert(stamp, v); }
         }
-        if let Some(v) = measured(&player["kills"]) {
-            kills.insert(stamp, v);
-        }
+        if let Some(v) = measured(&player["kills"]) { self.kills.insert(stamp, v); }
     }
-    let mut out = Vec::new();
-    for (label, unit, rate) in [
-        ("GPM", "gold/min", gpm),
-        ("XPM", "xp/min", xpm),
-        ("Kills", "kills", kills),
-    ] {
-        if out.len() == 2 {
-            break;
+    pub(crate) fn finish(self) -> Vec<Series> {
+        fn points(data: BTreeMap<i64, i32>, first: i64) -> Vec<(u32, i32)> {
+            let data: Vec<_> = data.into_iter().filter_map(|(t,v)| Some((u32::try_from(t-first).ok()?,v))).collect();
+            if data.len() <= 64 { return data; }
+            (0..64).map(|i| data[i * (data.len() - 1) / 63]).collect()
         }
-        if !rate.is_empty() {
-            out.push(Series {
-                label: label.into(),
-                unit: unit.into(),
-                points: points(rate),
-            });
-        }
+        let Some(first) = self.first else { return Vec::new(); };
+        [("GPM", "gold/min", self.gpm), ("XPM", "xp/min", self.xpm), ("Kills", "kills", self.kills)]
+            .into_iter().filter(|(_,_,rate)| !rate.is_empty()).take(2)
+            .map(|(label,unit,rate)| Series { label: label.into(), unit: unit.into(), points: points(rate, first) }).collect()
     }
-    out
 }
-
+#[cfg(test)]
 fn draft(report: &Report, path: PathBuf, icons: &[PathBuf]) -> Result<Draft> {
+    let mut preview = PreviewSeries::default();
+    for p in &report.packets {
+        if let Ok(raw) = p.state() { preview.observe(p.clock, &raw); }
+    }
+    draft_with_preview(report, path, icons, preview.finish(), None)
+}
+fn draft_with_preview(report: &Report, path: PathBuf, icons: &[PathBuf], series: Vec<Series>, source_bytes: Option<u64>) -> Result<Draft> {
     let latest = report
         .packets
         .iter()
@@ -282,6 +260,11 @@ fn draft(report: &Report, path: PathBuf, icons: &[PathBuf]) -> Result<Draft> {
         if !val.is_empty() && val != "-" {
             stats.push((key.into(), val));
         }
+    }
+    if let Some(bytes) = source_bytes {
+        // Standard v1 stat, not an opaque extension or executable reference.
+        // ShareCard.size_bytes is still the exact full downloadable archive.
+        stats.push(("Stored recording".into(), format!("{:.1} MB", bytes as f64 / 1_000_000.)));
     }
     let mut cells = Vec::new();
     if !hero_name.is_empty() {
@@ -344,19 +327,34 @@ fn draft(report: &Report, path: PathBuf, icons: &[PathBuf]) -> Result<Draft> {
         title: text(&title, 120, 240),
         stats,
         cells,
-        series: preview_series(report),
+        series,
         accent: Some([239, 197, 105]),
         format: FORMAT.into(),
         path,
     })
 }
 
+// Match-share preparation uses the same v1 gzip/JSON archive and integrity
+// checks as before. Balanced compression is faster for repetitive frames;
+// if that crosses the existing 96 MiB limit, try the old best-level writer.
+fn encode_share(report: &Report) -> Result<Vec<u8>> {
+    report.validate().map_err(anyhow::Error::msg)?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    serde_json::to_writer(&mut encoder, report)?;
+    let bytes = encoder.finish()?;
+    if bytes.len() <= dk2b_report_wire::MAX_COMPRESSED {
+        Ok(bytes)
+    } else {
+        dk2b_report_wire::encode(report)
+    }
+}
+
 fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor, stage: &AtomicU8) -> Result<()> {
     stage.store(1,Ordering::Relaxed);
-    let report = crate::report_export::export_for_share(db, match_id, cursor)?;
+    let (report, series, source_bytes) = crate::report_export::export_for_share_with_preview(db, match_id, cursor)?;
     bounded(&report)?;
     stage.store(2,Ordering::Relaxed);
-    let bytes = dk2b_report_wire::encode(&report)?;
+    let bytes = encode_share(&report)?;
     stage.store(3,Ordering::Relaxed);
     let path = share::new_export("dotamatch")?;
     let icons = db
@@ -369,7 +367,7 @@ fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor, stage: &
     if let Some(root) = public_icon_root().filter(|root| !roots.contains(root)) {
         roots.push(root);
     }
-    let draft = draft(&report, path.clone(), &roots)?;
+    let draft = draft_with_preview(&report, path.clone(), &roots, series, Some(source_bytes))?;
     stage.store(4,Ordering::Relaxed);
     let mut created = false;
     let written = (|| -> Result<()> {
@@ -879,6 +877,53 @@ mod tests {
     fn sample() -> Report {
         serde_json::from_value(serde_json::json!({"version":1,"game_id":"dota2","id":"00000000-0000-0000-0000-000000000001","agent_version":"test","nickname":"","comment":"","created_ms":0,"summary":{"dota_match_id":"42","hero":"npc_dota_hero_sniper","mode":"All Pick","result":"Win","first_seen":0,"last_seen":1000},"cursor":{"packet_id":1,"requested_clock":30.},"packets":[{"id":1,"session_id":1,"received_ms":0,"clock":30.,"raw":{"hero":{"name":"npc_dota_hero_sniper","alive":true},"player":{"gold":100,"kills":5,"deaths":1,"assists":2,"gpm":400},"items":{"slot0":{"name":"item_boots"}}}},{"id":2,"session_id":1,"received_ms":1000,"clock":31.,"raw":{"hero":{"name":"npc_dota_hero_sniper","alive":true},"player":{"gold":101,"kills":6,"deaths":1,"assists":3,"gpm":405},"items":{"slot0":{"name":"item_boots"},"slot1":{"name":"item_blink"}}}}],"plans":[],"teammates":[],"chat":null,"timeline":{"heroes":["axe",null,null,null,null,"lina",null,null,null,null],"notes":[],"events":[],"tavern":[]}})).unwrap()
     }
+    #[test]
+    fn compact_preview_stored_size_and_gzip_keep_existing_v1_decoder() {
+        let mut preview = PreviewSeries::default();
+        for i in 0..300 {
+            preview.observe(Some(i as f64), &serde_json::json!({"player":{"gpm":350+i,"xpm":500+i}}));
+        }
+        let series = preview.finish();
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].points.len(), 64);
+        assert_eq!(series[0].points.first(), Some(&(30_000, 380)));
+        assert_eq!(series[0].points.last(), Some(&(299_000, 649)));
+        let report = sample();
+        let bytes = encode_share(&report).unwrap();
+        let decoded = dk2b_report_wire::decode(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(&report).unwrap(), serde_json::to_value(decoded).unwrap());
+        let path = PathBuf::from("match.dotamatch");
+        let card = draft_with_preview(&report, path, &[], series, Some(12_300_000)).unwrap();
+        assert!(card.stats.contains(&("Stored recording".into(), "12.3 MB".into())));
+        assert!(serde_json::to_vec(&card).unwrap().len() < 16 * 1024);
+        assert!(card.cells.len() <= 7 && card.series.len() <= 2);
+    }
+
+    #[test]
+    #[ignore = "synthetic timing comparison; run explicitly"]
+    fn synthetic_enriched_share_compression_benchmark() {
+        use std::time::Instant;
+        let mut report = sample();
+        report.packets.clear();
+        // 4,000 repeated enriched frames, 10 heroes with slowly changing
+        // attributes and item slots. No real matches are read by this test.
+        for i in 1..=4_000i64 {
+            let heroes: Vec<_> = (0..10).map(|p| {
+                let items: Vec<_> = (0..6).map(|slot|serde_json::json!({"name":format!("item_{p}_{slot}"),"charges":(i/(slot+1))%10,"cooldown":i%17})).collect();
+                let abilities: Vec<_> = (0..6).map(|slot|serde_json::json!({"name":format!("ability_{p}_{slot}"),"level":(i/250).min(4),"cooldown":i%29})).collect();
+                serde_json::json!({"hero":format!("npc_dota_hero_{p}"),"position":[(i*7919+p*19)%12000,(i*1193+p*47)%12000],"health":1500+i%51,"mana":650+i%43,"items":items,"abilities":abilities})
+            }).collect();
+            let raw = serde_json::json!({"hero":{"name":"npc_dota_hero_sniper"},"player":{"gpm":350+i%300,"xpm":550+i%150},"allplayers":heroes});
+            report.packets.push(dk2b_report_types::Packet { id:i, session_id:1,received_ms:i*250,clock:Some(i as f64/4.),raw:serde_json::value::RawValue::from_string(raw.to_string()).unwrap() });
+        }
+        report.summary.last_seen=1_000_000;
+        let start=Instant::now();let best=dk2b_report_wire::encode(&report).unwrap();let best_time=start.elapsed();
+        let start=Instant::now();let fast=encode_share(&report).unwrap();let fast_time=start.elapsed();
+        let expected=serde_json::to_vec(&report).unwrap();
+        assert_eq!(serde_json::to_vec(&dk2b_report_wire::decode(&fast).unwrap()).unwrap(),expected);
+        println!("synthetic expanded {} bytes, level9 {} bytes {:?}, balanced {} bytes {:?}",expected.len(),best.len(),best_time,fast.len(),fast_time);
+    }
+
     #[test]
     fn shared_match_offer_metadata_matches_observed_recording_without_fabricated_icons() {
         let tmp = tempfile::tempdir().unwrap();
