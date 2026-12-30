@@ -1402,7 +1402,7 @@ pub(super) fn teamfights(
     seek
 }
 
-pub(super) fn advancement(ui: &mut Ui, s: &OfflineStats) -> Option<f64> {
+pub(super) fn advancement(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f64> {
     let mode = submode(
         ui,
         "progress-metric",
@@ -1454,6 +1454,10 @@ pub(super) fn advancement(ui: &mut Ui, s: &OfflineStats) -> Option<f64> {
         let painter = ui.painter_at(r);
         painter.rect_filled(r, 4., theme::INK);
         let plot = egui::Rect::from_min_max(r.min + vec2(38., 8.), r.max - vec2(20., 25.));
+        #[cfg(test)]
+        if left {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ranked-progress-plot"), plot));
+        }
         let x = |t: f64| plot.left() + plot.width() * ((t - start) / (end - start)) as f32;
         let y = |v: u64| plot.bottom() - plot.height() * v as f32 / max as f32;
         for k in 0..=4 {
@@ -1502,38 +1506,10 @@ pub(super) fn advancement(ui: &mut Ui, s: &OfflineStats) -> Option<f64> {
                 ],
                 Stroke::new(1.0_f32, theme::GOLD),
             );
-            let mut text = crate::clock_label(point.clock);
-            for i in 0..10 {
-                if let Some(n) = v(&point.players[i]) {
-                    text.push_str(&format!(
-                        "\n{}: {}",
-                        s.players[i]
-                            .hero
-                            .as_deref()
-                            .map(human_name)
-                            .unwrap_or_default(),
-                        number_text(n)
-                    ));
-                }
-            }
-            let galley =
-                painter.layout_no_wrap(text, egui::FontId::proportional(11.), theme::PAPER);
-            let size = galley.size() + vec2(14., 10.);
-            let mut at = cursor + vec2(13., 10.);
-            if at.x + size.x > r.right() {
-                at.x = cursor.x - size.x - 13.;
-            }
-            if at.y + size.y > r.bottom() {
-                at.y = cursor.y - size.y - 10.;
-            }
-            at.x = at.x.clamp(r.left(), (r.right() - size.x).max(r.left()));
-            at.y = at.y.clamp(r.top(), (r.bottom() - size.y).max(r.top()));
-            painter.rect_filled(
-                egui::Rect::from_min_size(at, size),
-                4.,
-                Color32::from_rgb(35, 29, 27),
+            ranked_graph_tooltip(
+                ui, &painter, r, cursor, point.clock, s, icons, false,
+                (0..10).filter_map(|i| v(&point.players[i]).map(|n| (i, n))).collect(),
             );
-            painter.galley(at + vec2(7., 5.), galley, theme::PAPER);
             if response.clicked() {
                 seek = Some(point.clock);
             }

@@ -1739,7 +1739,135 @@ fn economy_series(time: &EconomySample, is_xp: bool, team: usize) -> Option<f64>
         team,
     )
 }
-fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bool) -> Option<f64> {
+/// Draw a compact rank list at the observed clock for every player graph.
+/// Values and series identity travel together while sorting; unknown observations
+/// never become zeroes or fake heroes. Deltas compare adjacent observed ranks.
+fn ranked_graph_tooltip(
+    ui: &Ui,
+    painter: &egui::Painter,
+    outer: egui::Rect,
+    pointer: egui::Pos2,
+    clock: f64,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    team_chart: bool,
+    mut values: Vec<(usize, u64)>,
+) {
+    values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let font = egui::FontId::proportional(11.);
+    let small = egui::FontId::proportional(10.);
+    let muted = theme::PAPER.gamma_multiply(0.65);
+    let layout = |text: String, font: &egui::FontId, color| {
+        painter.layout_no_wrap(text, font.clone(), color)
+    };
+    let delta = |magnitude: u64, positive: bool| {
+        if magnitude == 0 {
+            layout("0".into(), &small, muted)
+        } else if positive {
+            layout(format!("+{}", number_text(magnitude)), &small, RADIANT)
+        } else {
+            layout(format!("-{}", number_text(magnitude)), &small, DIRE)
+        }
+    };
+    let lang = crate::i18n::lang(ui);
+    let mut rows = Vec::with_capacity(values.len());
+    for (rank, &(i, v)) in values.iter().enumerate() {
+        let hero = if team_chart { None } else { s.players[i].hero.as_deref() };
+        let label = if team_chart {
+            lang.text(if i == 0 { "Radiant" } else { "Dire" }).into()
+        } else {
+            hero.map(human_name).unwrap_or_else(|| format!("#{}", i + 1))
+        };
+        let color = if team_chart { team_color(i * 5) } else { COLORS[i] };
+        let previous = rank.checked_sub(1).map(|r| delta(values[r].1 - v, false));
+        let next = values.get(rank + 1).map(|row| delta(v - row.1, true));
+        rows.push((hero, layout(label, &font, color), layout(number_text(v), &font, theme::PAPER), previous, next));
+    }
+    let heading = layout(crate::clock_label(clock), &font, theme::PAPER);
+    let prev_heading = layout("Δ↑".into(), &small, muted);
+    let next_heading = layout("Δ↓".into(), &small, muted);
+    let compact_heading = layout("Δ".into(), &small, muted);
+    let (mut names, mut numbers, mut prev, mut next) = (0_f32, 0_f32, prev_heading.size().x, next_heading.size().x);
+    for (_, name, value, previous, following) in &rows {
+        names = names.max(name.size().x);
+        numbers = numbers.max(value.size().x);
+        if let Some(g) = previous { prev = prev.max(g.size().x); }
+        if let Some(g) = following { next = next.max(g.size().x); }
+    }
+    let icon_width = if team_chart { 0. } else { 20. };
+    let fixed = 14. + icon_width + 8. + numbers;
+    // Show both neighbors when the graph is wide enough. Narrow panels get
+    // the lead to the next rank, with previous-rank gap as last-row fallback.
+    let dual = fixed + names + 8. + prev + 4. + next <= outer.width();
+    let delta_width = if dual { prev + 4. + next } else { prev.max(next) };
+    // Keep numbers and deltas readable, shortening only the hero name on a
+    // very narrow graph. The legend and its hover still show the full name.
+    let max_name = (outer.width() - fixed - 8. - delta_width).max(0.);
+    names = names.min(max_name);
+    for (_, name, _, _, _) in &mut rows {
+        if name.size().x > names {
+            let mut job = (*name.job).clone();
+            job.wrap.max_width = names;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            *name = painter.layout_job(job);
+        }
+    }
+    let size = vec2(
+        (fixed + names + 8. + delta_width)
+            .max(heading.size().x + 14. + delta_width)
+            .min(outer.width()),
+        10. + 13. * (rows.len() + 1) as f32,
+    );
+    let mut at = pointer + vec2(13., 10.);
+    if at.x + size.x > outer.right() { at.x = pointer.x - size.x - 13.; }
+    if at.y + size.y > outer.bottom() { at.y = pointer.y - size.y - 10.; }
+    at.x = at.x.clamp(outer.left(), (outer.right() - size.x).max(outer.left()));
+    at.y = at.y.clamp(outer.top(), (outer.bottom() - size.y).max(outer.top()));
+    let rect = egui::Rect::from_min_size(at, size);
+    painter.rect_filled(rect, 5., Color32::from_rgb(35, 29, 27));
+    painter.rect_stroke(rect, 5., Stroke::new(1_f32, theme::EDGE), egui::StrokeKind::Inside);
+    let left = at.x + 7.;
+    let name_x = left + icon_width;
+    let number_right = name_x + names + 8. + numbers;
+    let next_right = rect.right() - 7.;
+    let prev_right = next_right - next - 4.;
+    let right_aligned = |g: &std::sync::Arc<egui::Galley>, right: f32, y: f32| {
+        painter.galley(pos2(right - g.size().x, y), g.clone(), theme::PAPER);
+    };
+    let top = at.y + 5.;
+    painter.galley(pos2(left, top), heading, theme::PAPER);
+    if dual {
+        right_aligned(&prev_heading, prev_right, top);
+        right_aligned(&next_heading, next_right, top);
+    } else {
+        right_aligned(&compact_heading, next_right, top);
+    }
+    for (i, (hero, name, value, previous, next)) in rows.into_iter().enumerate() {
+        let y = top + (i + 1) as f32 * 13.;
+        if let Some(hero) = hero {
+            if let Some(texture) = icons.get(ui.ctx(), "heroes", hero) {
+                crate::icons::paint_fitted(
+                    painter,
+                    egui::Rect::from_min_size(pos2(left, y + 1.), vec2(17., 10.)),
+                    &texture,
+                    Color32::WHITE,
+                );
+            }
+        }
+        painter.galley(pos2(name_x, y), name, theme::PAPER);
+        right_aligned(&value, number_right, y);
+        if dual {
+            if let Some(g) = previous { right_aligned(&g, prev_right, y); }
+            if let Some(g) = next { right_aligned(&g, next_right, y); }
+        } else if let Some(g) = next.or(previous) {
+            right_aligned(&g, next_right, y);
+        }
+    }
+}
+
+fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bool, icons: &mut dyn Icons) -> Option<f64> {
     ui.label(RichText::new(tr(ui, title)).strong());
     let values = |point: &EconomySample, i: usize| {
         if team_chart {
@@ -1785,6 +1913,8 @@ fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bo
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 4., theme::INK);
     let plot = egui::Rect::from_min_max(outer.min + vec2(36., 9.), outer.max - vec2(20., 25.));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ranked-economy-plot"), plot));
     for k in 0..=4 {
         let t = k as f32 / 4.;
         let y = plot.bottom() - plot.height() * t;
@@ -1856,45 +1986,11 @@ fn chart(ui: &mut Ui, s: &OfflineStats, title: &str, is_xp: bool, team_chart: bo
             [pos2(x, plot.top()), pos2(x, plot.bottom())],
             Stroke::new(1.0_f32, theme::GOLD),
         );
-        let lang = crate::i18n::lang(ui);
-        let mut text = crate::clock_label(point.clock);
-        for i in 0..n {
-            if let Some(v) = values(point, i) {
-                let label = if team_chart {
-                    lang.text(if i == 0 { "Radiant" } else { "Dire" }).into()
-                } else {
-                    s.players[i]
-                        .hero
-                        .as_deref()
-                        .map(human_name)
-                        .unwrap_or_else(|| format!("#{}", i + 1))
-                };
-                text.push_str(&format!("\n{label}: {}", number_text(v as u64)));
-            }
-        }
         let clicked = response.clicked();
-        let tooltip = painter.layout_no_wrap(text, egui::FontId::proportional(11.), theme::PAPER);
-        let size = tooltip.size() + vec2(14., 10.);
-        let mut at = pointer + vec2(13., 10.);
-        if at.x + size.x > outer.right() {
-            at.x = pointer.x - size.x - 13.;
-        }
-        if at.y + size.y > outer.bottom() {
-            at.y = pointer.y - size.y - 10.;
-        }
-        at.x =
-            at.x.clamp(outer.left(), (outer.right() - size.x).max(outer.left()));
-        at.y =
-            at.y.clamp(outer.top(), (outer.bottom() - size.y).max(outer.top()));
-        let r = egui::Rect::from_min_size(at, size);
-        painter.rect_filled(r, 5., Color32::from_rgb(35, 29, 27));
-        painter.rect_stroke(
-            r,
-            5.,
-            Stroke::new(1_f32, theme::EDGE),
-            egui::StrokeKind::Inside,
+        ranked_graph_tooltip(
+            ui, &painter, outer, pointer, point.clock, s, icons, team_chart,
+            (0..n).filter_map(|i| values(point, i).map(|v| (i, v as u64))).collect(),
         );
-        painter.galley(at + vec2(7., 5.), tooltip, theme::PAPER);
         if clicked {
             return Some(point.clock);
         }
@@ -1939,7 +2035,7 @@ fn economy(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f64> 
                 }
             });
             if graph == 2 {
-                seek = advanced_ui::advancement(ui, s);
+                seek = advanced_ui::advancement(ui, s, icons);
                 return;
             }
             half_panels(ui, |ui, left| {
@@ -1953,6 +2049,7 @@ fn economy(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f64> 
                     },
                     !left,
                     graph == 1,
+                    icons,
                 )
                 .or(seek);
             });
@@ -3142,6 +3239,80 @@ mod tests {
                 .iter()
                 .any(|(text, _, _)| text == "Emoticon #8" || text == "Post typed message")
         );
+    }
+    struct TestGraphIcons {
+        texture: Option<egui::TextureHandle>,
+        requested: Vec<String>,
+    }
+    impl Icons for TestGraphIcons {
+        fn get(&mut self, ctx: &egui::Context, kind: &str, name: &str) -> Option<egui::TextureHandle> {
+            assert_eq!(kind, "heroes");
+            self.requested.push(name.to_owned());
+            self.texture.get_or_insert_with(|| ctx.load_texture(
+                "synthetic graph icon", egui::ColorImage::filled([12, 7], Color32::WHITE),
+                egui::TextureOptions::NEAREST,
+            ));
+            self.texture.clone()
+        }
+    }
+    #[test]
+    fn economy_and_progress_hover_render_ranked_observations_and_real_icon_requests() {
+        let mut s = OfflineStats::default();
+        let heroes = ["axe", "lina", "sven", "tiny", "puck"];
+        for (i, hero) in heroes.into_iter().enumerate() {
+            s.players[i].hero = Some(format!("npc_dota_hero_{hero}"));
+        }
+        let scores = [Some(100), Some(500), Some(500), Some(200), None, None, None, None, None, None];
+        for clock in [0., 60.] {
+            s.economy.push(EconomySample { clock, net_worth: scores, total_xp: scores });
+            let mut progress = crate::advanced_stats::Progress { clock, ..Default::default() };
+            for (player, score) in progress.players.iter_mut().zip(scores) {
+                player.level = score;
+            }
+            s.advanced.progress.push(progress);
+        }
+        for progress in [false, true] {
+            let ctx = egui::Context::default();
+            let mut icons = TestGraphIcons { texture: None, requested: Vec::new() };
+            let graph_id = egui::Id::new(if progress { "ranked-progress-plot" } else { "ranked-economy-plot" });
+            let mut draw = |events| {
+                ctx.run(input(1000., 420., events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if progress {
+                            advanced_ui::advancement(ui, &s, &mut icons);
+                        } else {
+                            chart(ui, &s, "Net worth", false, false, &mut icons);
+                        }
+                    });
+                })
+            };
+            draw(vec![]);
+            let plot = ctx.data(|d| d.get_temp::<egui::Rect>(graph_id)).unwrap();
+            let output = draw(vec![egui::Event::PointerMoved(plot.center())]);
+            let names: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if ["Axe", "Lina", "Sven", "Tiny", "Puck"].contains(&t.galley.job.text.as_str()) => {
+                    Some((t.galley.job.text.as_str(), t.pos.y))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(names.iter().map(|n| n.0).collect::<Vec<_>>(), ["Lina", "Sven", "Tiny", "Axe"]);
+            assert!(names.windows(2).all(|n| n[0].1 < n[1].1));
+            for (label, expected_color) in [("+300", RADIANT), ("-300", DIRE), ("+100", RADIANT), ("-100", DIRE), ("0", theme::PAPER.gamma_multiply(0.65))] {
+                assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => t.galley.job.text == label
+                        && t.galley.job.sections.iter().any(|s| s.format.color == expected_color),
+                    _ => false,
+                }), "missing {label} / {expected_color:?}, progress={progress}");
+            }
+            assert_eq!(icons.requested, [
+                "npc_dota_hero_lina","npc_dota_hero_sven","npc_dota_hero_tiny","npc_dota_hero_axe",
+            ]);
+            let icon_id = icons.texture.as_ref().unwrap().id();
+            assert_eq!(output.shapes.iter().filter(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => mesh.texture_id == icon_id,
+                _ => false,
+            }).count(), 4);
+        }
     }
     fn frame(x: f64, net_worth: u64) -> Value {
         json!({"player":{"team2":{"player0":{"team_slot":0,"net_worth":net_worth,"total_xp":150,"kills":1}}, "team3":{"player0":{"team_slot":0,"net_worth":1100,"kills":0}}},"hero":{"team2":{"player0":{"name":"npc_dota_hero_sniper","alive":true,"xpos":x,"ypos":0}}, "team3":{"player0":{"name":"npc_dota_hero_axe","alive":true,"xpos":50,"ypos":50}}}})
