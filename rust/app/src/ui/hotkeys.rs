@@ -77,6 +77,36 @@ fn parse_binding(text: &str) -> Result<HotKey, String> {
     Ok(binding)
 }
 
+/// Capture a physical key chord, not its textual representation.
+pub(super) fn capture_key(ctx: &egui::Context) -> Option<Result<Option<String>, String>> {
+    ctx.input_mut(|input| {
+        let mut capture = None;
+        input.events.retain(|event| match event {
+            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers, .. } => {
+                if capture.is_none() {
+                    let key = physical_key.unwrap_or(*key);
+                    capture = Some(if key == egui::Key::Escape {
+                        Ok(None)
+                    } else if modifiers.mac_cmd {
+                        Err("Use Ctrl, Alt or Shift.".into())
+                    } else {
+                        let mut name = String::new();
+                        for (active, part) in [(modifiers.ctrl, "Ctrl+"), (modifiers.alt, "Alt+"), (modifiers.shift, "Shift+")] {
+                            if active { name.push_str(part); }
+                        }
+                        name.push_str(key.name());
+                        parse_binding(&name).map(|key| Some(display_binding(key)))
+                    });
+                }
+                false
+            }
+            egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => false,
+            _ => true,
+        });
+        capture
+    })
+}
+
 impl Bindings {
     fn parsed(&self) -> Result<[HotKey; 2], String> {
         let overlay = parse_binding(&self.overlay)?;

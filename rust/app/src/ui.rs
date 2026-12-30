@@ -646,16 +646,25 @@ impl BuddyApp {
 
     fn native_events(&mut self, ctx: &egui::Context, desktop_input: bool) {
         let hosted = crate::plugin::controls(ctx).is_some();
+        if desktop_input && (self.tab != Tab::Settings || !ctx.input(|input| input.focused)) {
+            self.settings_ui.hotkey_capture = None;
+        }
         if self.embedded_live {
-            // A retained Dota child must not reserve another game's shortcuts.
             let selected = self.vulkan_selected();
             let needs_keys = self.game_focus.show_overlay(ctx, selected);
-            if needs_keys && self.hotkeys.is_none() {
+            // Returning to Dota must not leave the live shortcuts suspended.
+            if needs_keys && self.settings_ui.hotkey_capture.is_some() && !desktop_input {
+                self.settings_ui.hotkey_capture = None;
+            }
+            if needs_keys && self.settings_ui.hotkey_capture.is_none() && self.hotkeys.is_none() {
                 self.hotkeys = Some(hotkeys::Global::new(ctx, &mut self.toasts, &self.prefs.hotkeys));
-            } else if !needs_keys {
+            } else if !needs_keys || self.settings_ui.hotkey_capture.is_some() {
                 self.hotkeys = None;
             }
+        } else if self.settings_ui.hotkey_capture.is_none() && std::mem::take(&mut self.settings_ui.hotkeys_suspended) && !hosted {
+            self.hotkeys = Some(hotkeys::Global::new(ctx, &mut self.toasts, &self.prefs.hotkeys));
         }
+        let capturing = self.settings_ui.hotkey_capture.is_some();
         if !hosted {
             // Unlike eframe, a process-isolated UI has no Win32 event loop.
             // Drain the hotkey helper window on its owning thread even with no host frames.
@@ -667,7 +676,7 @@ impl BuddyApp {
             if let Some(global) = &mut self.hotkeys {
                 global.dispatch(&mut self.overlay, &mut self.interactive);
             }
-            if desktop_input {
+            if desktop_input && !capturing {
                 hotkeys::focused(
                     ctx,
                     self.hotkeys.as_ref(),

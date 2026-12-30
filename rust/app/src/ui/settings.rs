@@ -18,7 +18,8 @@ pub(super) struct State {
     pending_dev_mode: Option<bool>,
     limit_draft: Option<u32>,
     limit_sent: Option<u32>,
-    hotkey_draft: Option<super::hotkeys::Bindings>,
+    pub(super) hotkey_capture: Option<super::hotkeys::Shortcut>,
+    pub(super) hotkeys_suspended: bool,
 }
 
 impl State {
@@ -312,38 +313,61 @@ impl BuddyApp {
     }
 
     fn shortcut_settings(&mut self, ui: &mut Ui) {
+        use super::hotkeys::{self, Shortcut};
         let l = lang(ui);
         ui.separator();
-        egui::CollapsingHeader::new(l.text("Overlay shortcuts")).default_open(false).show(ui, |ui| self.shortcut_fields(ui));
-    }
-
-    fn shortcut_fields(&mut self, ui: &mut Ui) {
-        let l = lang(ui);
-        let draft = self.settings_ui.hotkey_draft.get_or_insert_with(|| self.prefs.hotkeys.clone());
-        egui::Grid::new("dota-overlay-hotkeys").show(ui, |ui| {
-            ui.label(l.text("Show overlay shortcut"));
-            ui.add(TextEdit::singleline(&mut draft.overlay).desired_width(140.));
-            ui.end_row();
-            ui.label(l.text("Mouse interaction shortcut"));
-            ui.add(TextEdit::singleline(&mut draft.mouse).desired_width(140.));
-            ui.end_row();
-        });
-        ui.small("Ctrl+Alt+K, Alt+D, Shift+F8 · A–Z, 0–9, F1–F24");
-        let proposal = draft.normalized();
-        if let Err(message) = &proposal { ui.colored_label(egui::Color32::from_rgb(239, 190, 105), message); }
-        let mut apply = false;
-        let mut reset = false;
-        ui.horizontal(|ui| {
-            apply = ui.add_enabled(proposal.as_ref().is_ok_and(|v| v != &self.prefs.hotkeys), Button::new(l.text("Apply shortcuts"))).clicked();
-            reset = ui.button(l.text("Reset shortcuts")).clicked();
-        });
-        if reset {
-            self.settings_ui.hotkey_draft = Some(Default::default());
+        let was_capturing = self.settings_ui.hotkey_capture.is_some();
+        if let Some(target) = self.settings_ui.hotkey_capture {
+            if let Some(result) = hotkeys::capture_key(ui.ctx()) {
+                match result {
+                    Ok(Some(name)) => {
+                        let mut next = self.prefs.hotkeys.clone();
+                        match target {
+                            Shortcut::Overlay => next.overlay = name,
+                            Shortcut::Mouse => next.mouse = name,
+                        }
+                        match next.normalized() {
+                            Ok(bindings) => {
+                                self.settings_ui.hotkey_capture = None;
+                                self.update_hotkeys(ui.ctx(), bindings);
+                            }
+                            Err(error) => self.toasts.warning(error),
+                        }
+                    }
+                    Ok(None) => self.settings_ui.hotkey_capture = None,
+                    Err(error) => self.toasts.warning(error),
+                }
+            }
         }
-        if apply && let Ok(bindings) = proposal {
-            self.settings_ui.hotkey_draft = Some(bindings.clone());
-            self.update_hotkeys(ui.ctx(), bindings);
-            self.toasts.success("Overlay shortcuts saved");
+        if was_capturing && self.settings_ui.hotkey_capture.is_none() {
+            ui.memory_mut(|m| m.stop_text_input());
+        }
+        let names = self.prefs.hotkeys.clone();
+        let press = match l.code() {
+            "ru" => "Нажмите клавиши",
+            "ja" => "キーを押す",
+            _ => "Press keys",
+        };
+        for (target, title, name) in [
+            (Shortcut::Overlay, l.text("Show overlay shortcut"), names.overlay.as_str()),
+            (Shortcut::Mouse, l.text("Mouse interaction shortcut"), names.mouse.as_str()),
+        ] {
+            property(ui, title, |ui| {
+                let listening = self.settings_ui.hotkey_capture == Some(target);
+                let label = if listening { press } else { name };
+                let response = ui.add_sized([128., 22.], Button::new(RichText::new(label).monospace()).selected(listening));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("shortcut-button", target as usize)), response.rect));
+                if response.clicked() {
+                    self.settings_ui.hotkey_capture = (!listening).then_some(target);
+                    if !listening {
+                        response.request_focus();
+                        self.settings_ui.hotkeys_suspended |= self.hotkeys.take().is_some();
+                    }
+                } else if listening && response.lost_focus() {
+                    self.settings_ui.hotkey_capture = None;
+                }
+            });
         }
     }
 
@@ -673,4 +697,53 @@ mod size_tests {
         assert_eq!(parse_history_size("1,5 ГБ"), Some(1500.));
         assert_eq!(parse_history_size("1 TB"), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shortcut_button_records_physical_chord_and_persists_without_apply() {
+    let (mut app, _commands, _dir) = super::review_layout_tests::archived_app();
+    app.tab = super::Tab::Settings;
+    app.test_preview = true;
+    let ctx = egui::Context::default();
+    let draw = |app: &mut BuddyApp, events: Vec<egui::Event>| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 160.))),
+            focused: true,
+            events,
+            ..Default::default()
+        }, |ctx| {
+            app.native_events(ctx, true);
+            egui::CentralPanel::default().show(ctx, |ui| app.shortcut_settings(ui));
+        });
+    };
+    draw(&mut app, vec![]);
+    let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("shortcut-button", 0usize)))).unwrap();
+    let click = |pressed| egui::Event::PointerButton {
+        pos: rect.center(),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(&mut app, vec![egui::Event::PointerMoved(rect.center()), click(true)]);
+    draw(&mut app, vec![click(false)]);
+    assert_eq!(app.settings_ui.hotkey_capture, Some(super::hotkeys::Shortcut::Overlay));
+    // The existing mouse combination cannot be assigned twice.
+    let key = |key, physical_key, modifiers| egui::Event::Key { key, physical_key, modifiers, pressed: true, repeat: false };
+    draw(&mut app, vec![key(egui::Key::I, Some(egui::Key::I), egui::Modifiers::ALT)]);
+    assert_eq!(app.prefs.hotkeys, Default::default());
+    assert!(app.settings_ui.hotkey_capture.is_some());
+    assert!(!app.overlay && !app.interactive);
+    draw(&mut app, vec![key(egui::Key::A, Some(egui::Key::K), egui::Modifiers::CTRL | egui::Modifiers::SHIFT)]);
+    assert_eq!(app.prefs.hotkeys.overlay, "Ctrl+Shift+K");
+    assert!(app.settings_ui.hotkey_capture.is_none());
+    app.persist_prefs(true);
+    let persisted: super::OverlayPrefs = serde_json::from_slice(&std::fs::read(&app.prefs_path).unwrap()).unwrap();
+    assert_eq!(persisted.hotkeys, app.prefs.hotkeys);
+    draw(&mut app, vec![click(true)]);
+    draw(&mut app, vec![click(false)]);
+    assert!(app.settings_ui.hotkey_capture.is_some());
+    draw(&mut app, vec![key(egui::Key::Escape, None, egui::Modifiers::NONE)]);
+    assert!(app.settings_ui.hotkey_capture.is_none());
+    assert_eq!(app.prefs.hotkeys.overlay, "Ctrl+Shift+K");
 }
