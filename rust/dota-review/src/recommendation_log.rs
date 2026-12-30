@@ -1,10 +1,130 @@
 //! Time-stamped actual item recommendations. Never synthesizes missing history.
 use super::{GREEN, MUTED, clock_label, desktop, lang, tr};
 use crate::{
-    icons::Catalog, icons::Icons, phosphor::glyph, recommendations::BuildPurpose,
-    recommendations::RecommendationHistory,
+    icons::Catalog,
+    icons::Icons,
+    phosphor::glyph,
+    recommendations::BuildPurpose,
+    recommendations::{RecommendationHistory, RecommendationRevision},
 };
 use egui::{self, Color32, RichText, Ui};
+
+/// Select the last actual revision at or before the displayed clock; never
+/// substitute a future recommendation or regenerate one for a legacy report.
+pub fn current_revision(
+    history: &RecommendationHistory,
+    cursor: Option<f64>,
+) -> Option<&RecommendationRevision> {
+    let now = cursor.filter(|v| v.is_finite())?;
+    history
+        .entries
+        .iter()
+        .filter(|r| r.clock.is_some_and(|t| t.is_finite() && t <= now))
+        .max_by(|a, b| {
+            a.clock
+                .unwrap()
+                .total_cmp(&b.clock.unwrap())
+                .then_with(|| a.id.cmp(&b.id))
+        })
+}
+/// A permanent compact snapshot of the recorded recommendations, synchronized
+/// to the same displayed packet as the dashboard. Full history stays available.
+fn current(
+    ui: &mut Ui,
+    history: &RecommendationHistory,
+    cursor: Option<f64>,
+    icons: &mut dyn Icons,
+    catalog: &dyn Catalog,
+) {
+    let active = current_revision(history, cursor);
+    egui::Frame::new()
+        .fill(Color32::from_rgb(42, 58, 50))
+        .corner_radius(3.)
+        .inner_margin(4.)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.colored_label(GREEN, glyph("clock-counter-clockwise"));
+                if let Some(stamp) = active.and_then(|entry| entry.clock) {
+                    ui.small(RichText::new(clock_label(stamp)).monospace().color(GREEN));
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(ui, "Recorded recommendations"))
+                            .size(11.)
+                            .strong(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(tr(ui, "Recorded recommendations"));
+            });
+            let Some(active) = active else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(ui, "No recommendation recorded at this moment"))
+                            .small()
+                            .color(MUTED),
+                    )
+                    .truncate(),
+                );
+                return;
+            };
+            if active.purchases.is_empty() {
+                ui.small(tr(ui, "No current item suggestions."));
+                return;
+            }
+            let l = lang(ui);
+            ui.horizontal(|ui| {
+                let limit = ((ui.available_width() - 25.) / 30.).floor().max(1.) as usize;
+                for pick in active.purchases.iter().take(limit) {
+                    let (r, response) =
+                        ui.allocate_exact_size(egui::vec2(27., 20.), egui::Sense::hover());
+                    if let Some(tex) = icons.get(ui.ctx(), "items", &pick.item) {
+                        crate::icons::paint_fitted(ui.painter(), r, &tex, Color32::WHITE);
+                    } else {
+                        ui.painter().text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            glyph("coins"),
+                            egui::FontId::proportional(14.),
+                            MUTED,
+                        );
+                    }
+                    if active.purchases.len() == 1 {
+                        let name = catalog
+                            .definition("items", &pick.item)
+                            .and_then(|v| v["dname"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| {
+                                pick.item.trim_start_matches("item_").replace('_', " ")
+                            });
+                        ui.add(egui::Label::new(RichText::new(&name).size(11.)).truncate())
+                            .on_hover_text(pick.reason_for(l));
+                    }
+                    response.on_hover_ui(|ui| {
+                        let name = catalog
+                            .definition("items", &pick.item)
+                            .and_then(|v| v["dname"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| {
+                                pick.item.trim_start_matches("item_").replace('_', " ")
+                            });
+                        ui.strong(name);
+                        ui.label(format!("{} {}", glyph("coins"), pick.cost));
+                        ui.label(pick.reason_for(l));
+                    });
+                }
+                if active.purchases.len() > limit {
+                    ui.small(format!("+{}", active.purchases.len() - limit));
+                }
+            });
+        });
+    #[cfg(any(test, debug_assertions, feature = "test-probes"))]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("recommendation-current-test"),
+            active.map(|r| r.id),
+        )
+    });
+}
 
 pub fn show(
     ui: &mut Ui,
@@ -30,8 +150,16 @@ pub fn show(
                 )
                 .on_hover_text(tr(ui, "AI recommendation history"));
             });
+            current(ui, history, cursor, icons, catalog);
             ui.separator();
-            list(ui, history, cursor, (height - 44.).max(36.), icons, catalog)
+            list(
+                ui,
+                history,
+                cursor,
+                (height - 100.).max(36.),
+                icons,
+                catalog,
+            )
         })
         .inner
 }
@@ -43,6 +171,7 @@ pub fn compact(
     icons: &mut dyn Icons,
     catalog: &dyn Catalog,
 ) -> Option<f64> {
+    current(ui, history, cursor, icons, catalog);
     let button = ui.add_sized(
         [ui.available_width(), 22.],
         egui::Button::new(format!(
@@ -89,12 +218,7 @@ fn list(
         );
         return None;
     }
-    let active = history
-        .entries
-        .iter()
-        .rev()
-        .find(|r| r.clock.is_some_and(|t| cursor.is_none_or(|now| t <= now)))
-        .map(|r| r.id);
+    let active = current_revision(history, cursor).map(|r| r.id);
     let l = lang(ui);
     let mut selected = None;
     // The overview is painted in a scaled child layer. egui's built-in wheel
@@ -275,4 +399,28 @@ fn list(
         )
     });
     selected
+}
+
+#[test]
+fn recorded_recommendation_cursor_never_selects_future_or_unknown_time() {
+    let entry = |id, clock| RecommendationRevision {
+        id,
+        packet_id: id,
+        clock,
+        intent: String::new(),
+        purchases: vec![],
+    };
+    let h = RecommendationHistory {
+        entries: vec![
+            entry(3, Some(30.)),
+            entry(0, None),
+            entry(1, Some(10.)),
+            entry(2, Some(20.)),
+        ],
+        omitted: 0,
+    };
+    assert!(current_revision(&h, None).is_none());
+    assert!(current_revision(&h, Some(9.)).is_none());
+    assert_eq!(current_revision(&h, Some(20.)).unwrap().id, 2);
+    assert_eq!(current_revision(&h, Some(500.)).unwrap().id, 3);
 }

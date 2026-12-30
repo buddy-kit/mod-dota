@@ -34,6 +34,40 @@ pub struct Overview<'a> {
     pub analytics: Option<Analytics<'a>>,
 }
 
+/// Platform-neutral archived analysis dispatcher. Hosts supply only recorded
+/// data, optional map texture and displayed cursor. New tabs and renderer
+/// behavior remain shared between desktop, shared matches and WASM.
+pub fn analysis(
+    ui: &mut Ui,
+    tab: crate::offline_stats::Tab,
+    stats: Option<&crate::offline_stats::OfflineStats>,
+    chat: Option<&dk2b_report_types::ReplayChat>,
+    background: Option<&MapBackground>,
+    cursor: Option<f64>,
+    icons: &mut dyn Icons,
+) -> Option<f64> {
+    use crate::offline_stats::{self, Tab};
+    if tab == Tab::Chat {
+        return offline_stats::show_chat(ui, chat?, icons);
+    }
+    let stats = stats?;
+    match tab {
+        Tab::Overview | Tab::Chat => None,
+        Tab::Movement => {
+            offline_stats::show_movement_with_map(ui, stats, icons, background, cursor)
+        }
+        Tab::Vision => crate::vision_actions::show_at_clock(
+            ui,
+            &stats.vision_actions,
+            icons,
+            background,
+            cursor,
+        ),
+        Tab::Teamfights => offline_stats::show_teamfights_with_map(ui, stats, icons, background),
+        _ => offline_stats::show(ui, tab, stats, icons),
+    }
+}
+
 pub fn mode_label(mode: &str, language: Language) -> String {
     let mode = match mode {
         "Local bots / test" => language.text("Local bots"),

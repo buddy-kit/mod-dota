@@ -872,12 +872,7 @@ impl Viewer {
                             let background = if matches!(tab, dota_review::offline_stats::Tab::Vision | dota_review::offline_stats::Tab::Movement | dota_review::offline_stats::Tab::Teamfights) {
                                 crate::ui::review_map::background(ui, &self.raw, Some(self.report.summary.first_seen))
                             } else { None };
-                            return ui.push_id(("shared-match-analysis", &self.report.id), |ui| match tab {
-                                dota_review::offline_stats::Tab::Movement => dota_review::offline_stats::show_movement_with_map(ui, stats, &mut self.icons, background.as_ref(), clock),
-                                dota_review::offline_stats::Tab::Vision => dota_review::vision_actions::show_at_clock(ui, &stats.vision_actions, &mut self.icons, background.as_ref(), clock),
-                                dota_review::offline_stats::Tab::Teamfights => dota_review::offline_stats::show_teamfights_with_map(ui, stats, &mut self.icons, background.as_ref()),
-                                _ => dota_review::offline_stats::show(ui, tab, stats, &mut self.icons),
-                            }).inner;
+                            return ui.push_id(("shared-match-analysis", &self.report.id), |ui| dota_review::dashboard::analysis(ui,tab,Some(stats),None,background.as_ref(),clock,&mut self.icons)).inner;
                         }
                     }
                     let clock = self.cursor.requested_clock.or_else(|| {
