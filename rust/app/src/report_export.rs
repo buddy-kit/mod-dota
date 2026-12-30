@@ -28,11 +28,12 @@ pub(crate) fn export_for_share(path: &Path, match_id: i64, cursor: ReviewCursor)
 /// the lightweight preview, avoiding another parse of every enriched packet.
 pub(crate) fn export_for_share_with_preview(
     path: &Path, match_id: i64, cursor: ReviewCursor,
-) -> Result<(Report, Vec<buddy_plugin_api::share::Series>, u64)> {
+) -> Result<(Report, Vec<buddy_plugin_api::share::Series>, Option<crate::shared_match::PreviewInventory>, u64)> {
     let mut metrics = ShareMetrics::default();
     let report = export_impl(path, match_id, cursor,
         &uuid::Uuid::new_v4().to_string(), "", false, true, Some(&mut metrics))?;
-    Ok((report, metrics.preview.finish(), metrics.source_bytes))
+    let (series, inventory) = metrics.preview.finish_with_inventory();
+    Ok((report, series, inventory, metrics.source_bytes))
 }
 
 #[derive(Default)]

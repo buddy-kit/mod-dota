@@ -11,8 +11,8 @@ jobs:
     name: Release
     uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-2
     with:
-      # RC uses the exact public Buddy SDK commit supporting host Social and shared matches.
-      buddy_ref: 8b0f8ba750dce82e4a956ca1cc98b79a833d607d
+      # Exact Buddy SDK commit with optional inventory timelines; older hosts retain static cards.
+      buddy_ref: 941deed8ec1c69ca8e68a65a8c60789130ae4359
       plugin_id: dota2
       plugin_dir: mod-dota
       metadata_path: plugin.json
