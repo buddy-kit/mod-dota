@@ -846,11 +846,10 @@ pub(crate) fn apply(db: &Connection, detail: &mut MatchDetail) -> Result<()> {
         |r| r.get(0),
     )?;
     let index: Index = serde_json::from_str(&body)?;
-    detail.offline_stats = index.offline_stats.clone();
-    if let Some(stats) = &mut detail.offline_stats {
-        stats.attach_movement_tracks(&index.tracks);
-    }
-    detail.offline_chat = index.offline_chat.clone();
+    // The index was decoded for this response: move owned analytics rather
+    // than deep-cloning every trajectory and full replay chat on each seek.
+    detail.offline_stats = index.offline_stats;
+    detail.offline_chat = index.offline_chat;
     let time = detail
         .requested_clock
         .or(detail.clock)
@@ -873,6 +872,11 @@ pub(crate) fn apply(db: &Connection, detail: &mut MatchDetail) -> Result<()> {
         }
     }
     dota_review::replay_tracks::apply_recent(&mut detail.latest, &index.tracks, Some(time));
+    if let Some(stats) = &mut detail.offline_stats
+        && !dota_review::replay_tracks::is_empty(&index.tracks)
+    {
+        stats.movement_tracks = index.tracks;
+    }
     // Retain original recommendations, item sightings and mobility where replay inventory was not decoded.
     let activity = &mut detail.activity;
     if !index.activity.route.is_empty() {
