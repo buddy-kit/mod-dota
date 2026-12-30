@@ -2625,6 +2625,77 @@ fn objectives(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f6
     unknown_note(ui);
     seek
 }
+// Keep recorded actions legible but lower contrast than authored messages.
+// The replay channel (not string matching) is the authoritative discriminator.
+const CHAT_TEXT_COLOR: Color32 = theme::PAPER;
+const CHAT_ACTION_COLOR: Color32 = Color32::from_rgb(171, 153, 134);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChatRowKind {
+    Typed,
+    Wheel,
+    Emoticon,
+}
+fn chat_row_kind(m: &dk2b_report_types::ReplayChatMessage) -> ChatRowKind {
+    use dk2b_report_types::ReplayChatChannel as Channel;
+    match m.channel {
+        Channel::Wheel if m.wheel_id.is_none() && m.emoticon_id.is_some() => ChatRowKind::Emoticon,
+        Channel::Wheel => ChatRowKind::Wheel,
+        _ => ChatRowKind::Typed,
+    }
+}
+fn chat_action_caption(
+    m: &dk2b_report_types::ReplayChatMessage,
+    wheel_label: &str,
+    emoticon_label: &str,
+    hero_label: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(id) = m.wheel_id {
+        parts.push(format!("{wheel_label} #{id}"));
+    }
+    if let Some(id) = m.emoticon_id {
+        parts.push(format!("{emoticon_label} #{id}"));
+    }
+    if parts.is_empty() {
+        // Legacy/incomplete action: never invent the underlying phrase.
+        parts.push(wheel_label.to_owned());
+    }
+    if let Some(hero) = m.wheel_hero.as_deref() {
+        parts.push(format!("{hero_label}: {}", human_name(hero)));
+    }
+    if let Some(text) = m.text.as_deref().filter(|s| !s.trim().is_empty()) {
+        // A recorded wheel phrase remains an action even when text is present.
+        parts.push(text.to_owned());
+    }
+    parts.join(" · ")
+}
+fn paint_chat_action_icon(ui: &mut Ui, kind: ChatRowKind, description: &str) {
+    let (r, response) = ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
+    let p = ui.painter();
+    let c = r.center();
+    let pen = Stroke::new(1.15_f32, CHAT_ACTION_COLOR);
+    p.circle_stroke(c, 5.4, pen);
+    match kind {
+        ChatRowKind::Wheel => {
+            // Small radial selector: no font dependency or invented game icon.
+            p.circle_filled(c, 1.5, CHAT_ACTION_COLOR);
+            for d in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
+                p.line_segment([c + d * 2.7, c + d * 5.3], pen);
+            }
+        }
+        ChatRowKind::Emoticon => {
+            for x in [-1.8, 1.8] {
+                p.circle_filled(c + vec2(x, -1.5), 0.7, CHAT_ACTION_COLOR);
+            }
+            p.line_segment([c + vec2(-2.4, 1.0), c + vec2(0., 2.7)], pen);
+            p.line_segment([c + vec2(0., 2.7), c + vec2(2.4, 1.0)], pen);
+        }
+        ChatRowKind::Typed => {}
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, description));
+    response.on_hover_text(description);
+}
 /// Actual match chat captured from the replay, distinct from Buddy's AI conversation.
 pub fn show_chat(
     ui: &mut Ui,
@@ -2642,12 +2713,18 @@ fn show_chat_body(
     section(ui, "Chat", "Player messages recorded in the replay.");
     let filter_id = ui.id().with("game-chat-filter");
     let mut filter = ui.data(|d| d.get_temp::<usize>(filter_id)).unwrap_or(0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (i, label) in ["All messages", "All chat", "Team chat", "Chat Wheel"]
             .into_iter()
             .enumerate()
         {
-            ui.selectable_value(&mut filter, i, tr(ui, label));
+            let response = ui.selectable_value(&mut filter, i, tr(ui, label));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(("game-chat-filter-test", i)), response.rect)
+            });
+            #[cfg(not(test))]
+            let _ = response;
         }
         ui.weak(format!("{}", chat.messages.len()));
     });
@@ -2676,21 +2753,34 @@ fn show_chat_body(
             .show(ui, |ui| {
                 for (i, m) in rows.iter().enumerate() {
                     ui.push_id(i, |ui| {
+                        let kind = chat_row_kind(m);
+                        let is_action = kind != ChatRowKind::Typed;
+                        let compact = ui.available_width() < 500.;
                         let color = match m.team {
                             Some(2) => RADIANT,
                             Some(3) => DIRE,
                             _ => theme::PAPER,
                         };
                         ui.horizontal(|ui| {
+                            if compact {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                            }
+                            let row_h = if is_action { 21. } else { 25. };
                             ui.allocate_ui_with_layout(
-                                vec2(53., 25.),
+                                vec2(if compact { 44. } else { 53. }, row_h),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     if let Some(clock) = m.clock {
-                                        if time_link(ui, clock)
-                                            .on_hover_text(tr(ui, "Inspect this moment"))
-                                            .clicked()
-                                        {
+                                        let response = time_link(ui, clock)
+                                            .on_hover_text(tr(ui, "Inspect this moment"));
+                                        #[cfg(test)]
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                egui::Id::new(("game-chat-time-test", i)),
+                                                response.rect,
+                                            )
+                                        });
+                                        if response.clicked() {
                                             seek = Some(clock);
                                         }
                                     } else {
@@ -2698,8 +2788,10 @@ fn show_chat_body(
                                     }
                                 },
                             );
-                            let (r, response) =
-                                ui.allocate_exact_size(vec2(31., 23.), egui::Sense::hover());
+                            let (r, response) = ui.allocate_exact_size(
+                                vec2(if compact { 25. } else { 31. }, row_h - 2.),
+                                egui::Sense::hover(),
+                            );
                             if let Some(hero) = m.hero.as_deref() {
                                 if let Some(t) = icons.get(ui.ctx(), "heroes", hero) {
                                     crate::icons::paint_fitted(ui.painter(), r, &t, Color32::WHITE);
@@ -2710,15 +2802,18 @@ fn show_chat_body(
                                 Channel::All => "ALL",
                                 Channel::Allies => "TEAM",
                                 Channel::PostGame => "POST",
+                                Channel::Wheel if kind == ChatRowKind::Emoticon => "EMOTE",
                                 Channel::Wheel => "WHEEL",
                             };
                             ui.add_sized(
-                                vec2(49., 23.),
-                                egui::Label::new(
-                                    RichText::new(channel)
-                                        .small()
-                                        .color(theme::PAPER.gamma_multiply(0.7)),
-                                )
+                                vec2(if compact { 40. } else { 49. }, row_h - 2.),
+                                egui::Label::new(RichText::new(channel).small().color(
+                                    if is_action {
+                                        CHAT_ACTION_COLOR
+                                    } else {
+                                        theme::PAPER.gamma_multiply(0.8)
+                                    },
+                                ))
                                 .halign(egui::Align::Min),
                             );
                             let name = m
@@ -2727,28 +2822,52 @@ fn show_chat_body(
                                 .or_else(|| m.hero.as_deref().map(human_name))
                                 .or_else(|| m.player_id.map(|i| format!("#{}", i + 1)))
                                 .unwrap_or_else(|| "–".into());
-                            let width = (ui.available_width() * 0.22).clamp(100., 235.);
+                            let width = (ui.available_width() * if compact { 0.29 } else { 0.22 })
+                                .clamp(if compact { 56. } else { 100. }, 235.);
                             ui.allocate_ui_with_layout(
-                                vec2(width, 23.),
+                                vec2(width, row_h - 2.),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.set_width(width);
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&name).color(color).strong(),
-                                        )
+                                        egui::Label::new(if is_action {
+                                            RichText::new(&name).color(color).size(12.)
+                                        } else {
+                                            RichText::new(&name).color(color).strong()
+                                        })
                                         .truncate()
                                         .halign(egui::Align::Min),
                                     )
                                     .on_hover_text(&name);
                                 },
                             );
-                            let message = m.text.clone().unwrap_or_else(|| {
-                                m.wheel_id
-                                    .map(|id| format!("{} #{id}", tr(ui, "Chat Wheel")))
-                                    .unwrap_or_else(|| tr(ui, "Chat Wheel").into())
-                            });
-                            ui.add(egui::Label::new(message).wrap());
+                            if is_action {
+                                let caption = chat_action_caption(
+                                    m,
+                                    tr(ui, "Chat Wheel"),
+                                    tr(ui, "Emoticon"),
+                                    tr(ui, "Hero"),
+                                );
+                                paint_chat_action_icon(ui, kind, &caption);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&caption).size(12.).color(CHAT_ACTION_COLOR),
+                                    )
+                                    .wrap(),
+                                )
+                                .on_hover_text(caption);
+                            } else {
+                                // A player literally typing 'Chat Wheel #76' is still
+                                // a typed message, not a wheel action.
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(m.text.as_deref().unwrap_or("-"))
+                                            .color(CHAT_TEXT_COLOR)
+                                            .size(14.),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         });
                     });
                 }
@@ -2816,6 +2935,213 @@ mod tests {
         fn get(&mut self, _: &egui::Context, _: &str, _: &str) -> Option<egui::TextureHandle> {
             None
         }
+    }
+    fn chat_fixture() -> dk2b_report_types::ReplayChat {
+        use dk2b_report_types::{ReplayChat, ReplayChatChannel as Channel, ReplayChatMessage};
+        let typed = ReplayChatMessage {
+            clock: Some(10.),
+            player_id: Some(0),
+            nickname: Some("Radiant player".into()),
+            hero: Some("npc_dota_hero_axe".into()),
+            team: Some(2),
+            channel: Channel::All,
+            text: Some("Chat Wheel #76".into()),
+            wheel_id: None,
+            wheel_hero: None,
+            emoticon_id: None,
+        };
+        let team = ReplayChatMessage {
+            clock: Some(20.),
+            player_id: Some(5),
+            nickname: Some("Dire player".into()),
+            hero: Some("npc_dota_hero_sniper".into()),
+            team: Some(3),
+            channel: Channel::Allies,
+            text: Some("Team typed message".into()),
+            ..typed.clone()
+        };
+        let post = ReplayChatMessage {
+            clock: Some(30.),
+            channel: Channel::PostGame,
+            text: Some("Post typed message".into()),
+            ..typed.clone()
+        };
+        let wheel = ReplayChatMessage {
+            clock: Some(76.),
+            channel: Channel::Wheel,
+            text: None,
+            wheel_id: Some(76),
+            ..typed.clone()
+        };
+        let emote = ReplayChatMessage {
+            clock: Some(88.),
+            channel: Channel::Wheel,
+            text: None,
+            emoticon_id: Some(8),
+            ..team.clone()
+        };
+        let observed = ReplayChatMessage {
+            clock: Some(90.),
+            channel: Channel::Wheel,
+            text: Some("Recorded cue".into()),
+            wheel_id: Some(5),
+            wheel_hero: Some("npc_dota_hero_axe".into()),
+            emoticon_id: Some(9),
+            ..team.clone()
+        };
+        ReplayChat {
+            messages: vec![typed, team, post, wheel, emote, observed],
+            truncated: false,
+        }
+    }
+    fn chat_text_shapes(output: &egui::FullOutput) -> Vec<(String, Color32, f32)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    return None;
+                };
+                let format = &t.galley.job.sections.first()?.format;
+                let color =
+                    t.override_text_color
+                        .unwrap_or(if format.color == Color32::PLACEHOLDER {
+                            t.fallback_color
+                        } else {
+                            format.color
+                        });
+                Some((t.galley.job.text.clone(), color, format.font_id.size))
+            })
+            .collect()
+    }
+    #[test]
+    fn match_chat_renderer_distinguishes_authored_text_from_game_actions() {
+        let chat = chat_fixture();
+        assert!(chat.validate());
+        assert_eq!(chat_row_kind(&chat.messages[0]), ChatRowKind::Typed);
+        assert_eq!(chat_row_kind(&chat.messages[3]), ChatRowKind::Wheel);
+        assert_eq!(chat_row_kind(&chat.messages[4]), ChatRowKind::Emoticon);
+        assert_eq!(chat_row_kind(&chat.messages[5]), ChatRowKind::Wheel);
+        for width in [390., 1000.] {
+            let ctx = egui::Context::default();
+            let mut icons = NoIcons;
+            let render = ctx.run(input(width, 500., vec![]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_chat(ui, &chat, &mut icons);
+                });
+            });
+            let labels = chat_text_shapes(&render);
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, size)| text == "Chat Wheel #76"
+                        && *color == CHAT_TEXT_COLOR
+                        && *size == 14.),
+                "typed lookalike not rendered as typed: {labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, size)| text == "Chat Wheel #76"
+                        && *color == CHAT_ACTION_COLOR
+                        && *size == 12.),
+                "wheel not rendered as muted action: {labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, _)| text == "Emoticon #8" && *color == CHAT_ACTION_COLOR)
+            );
+            let observed = labels
+                .iter()
+                .find(|(text, _, _)| text.starts_with("Chat Wheel #5"))
+                .expect("observed action");
+            assert!(
+                observed.0.contains("Emoticon #9")
+                    && observed.0.contains("Axe")
+                    && observed.0.contains("Recorded cue")
+            );
+            assert_eq!(observed.1, CHAT_ACTION_COLOR);
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, _)| text.contains("Radiant") && *color == RADIANT)
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(text, color, _)| text.contains("Dire") && *color == DIRE)
+            );
+            let action_outlines = render.shapes.iter().filter(|shape|
+                matches!(&shape.shape, egui::Shape::Circle(c) if c.stroke.color==CHAT_ACTION_COLOR && (c.radius-5.4).abs()<0.01)).count();
+            assert_eq!(
+                action_outlines, 3,
+                "each recorded action has an icon, typed messages do not"
+            );
+        }
+    }
+    #[test]
+    fn match_chat_renderer_filters_and_timestamp_seek_remain_interactive() {
+        let chat = chat_fixture();
+        let ctx = egui::Context::default();
+        let mut icons = NoIcons;
+        let mut render = |events| {
+            let mut seek = None;
+            let out = ctx.run(input(700., 500., events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    seek = show_chat(ui, &chat, &mut icons);
+                });
+            });
+            (chat_text_shapes(&out), seek)
+        };
+        let _ = render(vec![]);
+        let _ = render(vec![]);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let filter = |idx| {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("game-chat-filter-test", idx))))
+                .unwrap()
+                .center()
+        };
+        let pos = filter(3usize);
+        let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let _ = render(vec![press(pos, false)]);
+        let (wheel, _) = render(vec![]);
+        assert!(wheel.iter().any(|(text, _, _)| text == "Emoticon #8"));
+        assert!(
+            !wheel
+                .iter()
+                .any(|(text, _, _)| text == "Team typed message" || text == "Post typed message")
+        );
+        assert!(
+            !wheel
+                .iter()
+                .any(|(text, color, _)| text == "Chat Wheel #76" && *color == CHAT_TEXT_COLOR)
+        );
+        let pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("game-chat-time-test", 0usize))))
+            .unwrap()
+            .center();
+        let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let (_, seek) = render(vec![press(pos, false)]);
+        assert_eq!(seek, Some(76.));
+        let pos = filter(2usize);
+        let _ = render(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let _ = render(vec![press(pos, false)]);
+        let (team, _) = render(vec![]);
+        assert!(
+            team.iter()
+                .any(|(text, color, _)| text == "Team typed message" && *color == CHAT_TEXT_COLOR)
+        );
+        assert!(
+            !team
+                .iter()
+                .any(|(text, _, _)| text == "Emoticon #8" || text == "Post typed message")
+        );
     }
     fn frame(x: f64, net_worth: u64) -> Value {
         json!({"player":{"team2":{"player0":{"team_slot":0,"net_worth":net_worth,"total_xp":150,"kills":1}}, "team3":{"player0":{"team_slot":0,"net_worth":1100,"kills":0}}},"hero":{"team2":{"player0":{"name":"npc_dota_hero_sniper","alive":true,"xpos":x,"ypos":0}}, "team3":{"player0":{"name":"npc_dota_hero_axe","alive":true,"xpos":50,"ypos":50}}}})
