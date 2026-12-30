@@ -150,6 +150,8 @@ pub struct MatchDetail {
     /// Retrospective labels for history only. AI reads its pinned GSI packet.
     #[serde(default)]
     pub combat: CombatHistory,
+    /// Stored recording bytes (GSI, imported replay enrichment and peer/reference payloads).
+    /// Retains the historical wire field name for older clients.
     #[serde(default)]
     pub snapshot_bytes: Option<u64>,
     #[serde(default)]

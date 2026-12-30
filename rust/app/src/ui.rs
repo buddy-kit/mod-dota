@@ -1996,7 +1996,7 @@ fn timeline(
                     ui.label(egui::RichText::new(badge).small().monospace().color(MUTED))
                 })
                 .response
-                .on_hover_text(tr(ui, "Recorded snapshots and their total size"));
+                .on_hover_text(tr(ui, "Stored recording including replay enrichment (not download size)"));
             if !detail.summary.dota_match_id.starts_with("local:") {
                 title.on_hover_text(localized_format!(
                     ui,
