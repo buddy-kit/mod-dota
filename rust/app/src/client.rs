@@ -1,6 +1,7 @@
 use crate::{config::Config, model::*};
 use anyhow::{Context, Result};
 use std::{
+    collections::VecDeque,
     net::TcpStream,
     path::Path,
     sync::{Arc, Mutex, OnceLock, mpsc::Receiver},
@@ -35,6 +36,70 @@ pub fn connect(config: &Config) -> Result<tungstenite::WebSocket<TcpStream>> {
     Ok(ws)
 }
 
+fn selection(command: &ClientCommand) -> Option<MatchSelection> {
+    match command {
+        ClientCommand::SelectMatch(id) => Some(MatchSelection {
+            id: *id,
+            clock: None,
+        }),
+        ClientCommand::SeekMatch {
+            match_id,
+            clock_seconds,
+        } => Some(MatchSelection {
+            id: *match_id,
+            clock: Some(*clock_seconds),
+        }),
+        _ => None,
+    }
+}
+fn enqueue(queue: &mut VecDeque<ClientCommand>, command: ClientCommand, waiting: bool) {
+    // Refresh carries no side effects; any pending command produces a full
+    // snapshot. Never let periodic refresh separate two scrubbing updates.
+    if matches!(command, ClientCommand::Refresh) && (waiting || !queue.is_empty()) {
+        return;
+    }
+    if selection(&command).is_some() {
+        while queue
+            .back()
+            .is_some_and(|last| selection(last).is_some() || matches!(last, ClientCommand::Refresh))
+        {
+            queue.pop_back();
+        }
+    }
+    queue.push_back(command);
+}
+#[derive(Default)]
+struct SeekGate {
+    inflight: Option<(MatchSelection, Instant)>,
+}
+impl SeekGate {
+    fn sent(&mut self, point: MatchSelection) {
+        self.inflight = Some((point, Instant::now()));
+    }
+    fn awaiting(&self) -> bool {
+        self.inflight.is_some()
+    }
+    fn next(&self, queue: &mut VecDeque<ClientCommand>) -> Option<ClientCommand> {
+        if self.awaiting() && queue.front().is_some_and(|cmd| selection(cmd).is_some()) {
+            return None;
+        }
+        queue.pop_front()
+    }
+    fn observe(&mut self, snapshot: &UiSnapshot) {
+        if self.inflight.is_some_and(|(point, _)| {
+            snapshot.selected.as_ref().is_some_and(|detail| {
+                point.id == detail.summary.id && point.clock == detail.requested_clock
+            }) || snapshot.error.is_some()
+        }) {
+            self.inflight = None;
+        }
+    }
+    fn expired(&self) -> bool {
+        self.inflight
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(30))
+    }
+}
+
 pub fn start(
     config: Config,
     commands: Receiver<ClientCommand>,
@@ -63,7 +128,7 @@ pub fn start(
                         | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                         Ok(ClientCommand::Refresh) => continue,
                         Ok(command) => {
-                            pending.push_back(command);
+                            enqueue(&mut pending, command, false);
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -78,56 +143,62 @@ pub fn start(
                     continue;
                 }
             }
-            if let Some(selection) = selected {
-                let _ = send(&mut socket, &selection.command());
+            let mut gate = SeekGate::default();
+            while let Ok(command) = commands.try_recv() {
+                enqueue(&mut pending, command, false);
+            }
+            if let Some(selection) = selected
+                && !pending
+                    .iter()
+                    .any(|command| crate::client::selection(command).is_some())
+            {
+                if send(&mut socket, &selection.command()).is_err() {
+                    continue;
+                }
+                gate.sent(selection);
             }
             if let Some(command) = &replay {
                 let _ = send(&mut socket, command);
             }
             let mut refresh = Instant::now() - Duration::from_secs(2);
             'connected: loop {
+                // Drain before sending, so a burst contributes only its latest
+                // cursor. Keep destructive/settings/chat commands in order.
                 loop {
-                    let next = pending
-                        .pop_front()
-                        .map(Ok)
-                        .unwrap_or_else(|| commands.try_recv());
-                    match next {
-                        Ok(command) => {
-                            if matches!(command, ClientCommand::SetOverlayTasks(_)) {
-                                overlay_tasks = Some(command.clone());
-                            }
-                            if matches!(command, ClientCommand::SimulateOverlay { .. }) {
-                                replay = Some(command.clone());
-                            }
-                            match command {
-                                ClientCommand::SelectMatch(id) => {
-                                    selected = Some(MatchSelection { id, clock: None })
-                                }
-                                ClientCommand::SeekMatch {
-                                    match_id,
-                                    clock_seconds,
-                                } => {
-                                    selected = Some(MatchSelection {
-                                        id: match_id,
-                                        clock: Some(clock_seconds),
-                                    })
-                                }
-                                _ => {}
-                            }
-                            let exit = matches!(command, ClientCommand::Shutdown);
-                            if send(&mut socket, &command).is_err() {
-                                pending.push_front(command);
-                                break 'connected;
-                            }
-                            if exit {
-                                return;
-                            }
-                        }
+                    match commands.try_recv() {
+                        Ok(command) => enqueue(&mut pending, command, gate.awaiting()),
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
-                if refresh.elapsed() > Duration::from_secs(1) {
+                while let Some(command) = gate.next(&mut pending) {
+                    if matches!(command, ClientCommand::SetOverlayTasks(_)) {
+                        overlay_tasks = Some(command.clone());
+                    }
+                    if matches!(command, ClientCommand::SimulateOverlay { .. }) {
+                        replay = Some(command.clone());
+                    }
+                    let point = selection(&command);
+                    let exit = matches!(command, ClientCommand::Shutdown);
+                    if send(&mut socket, &command).is_err() {
+                        pending.push_front(command);
+                        break 'connected;
+                    }
+                    if let Some(point) = point {
+                        selected = Some(point);
+                        gate.sent(point);
+                    }
+                    if exit {
+                        return;
+                    }
+                }
+                if gate.expired() {
+                    break 'connected;
+                }
+                if !gate.awaiting()
+                    && pending.is_empty()
+                    && refresh.elapsed() > Duration::from_secs(1)
+                {
                     if send(&mut socket, &ClientCommand::Refresh).is_err() {
                         break;
                     }
@@ -138,7 +209,8 @@ pub fn start(
                         Ok(FastUpdate::TeamUpdate(update)) => updates.team(update),
                         Ok(FastUpdate::LiveUpdate(update)) => updates.live(*update),
                         Err(_) => {
-                            if let Ok(snapshot) = serde_json::from_str(&text) {
+                            if let Ok(snapshot) = serde_json::from_str::<UiSnapshot>(&text) {
+                                gate.observe(&snapshot);
                                 updates.publish(snapshot);
                             }
                         }
@@ -185,6 +257,10 @@ impl UiInbox {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_publish(&self, snapshot: UiSnapshot) {
+        self.publish(snapshot);
+    }
     fn publish(&self, mut snapshot: UiSnapshot) {
         let mut pending = self.pending.lock().unwrap();
         snapshot.ai_settings_saved |= pending
@@ -285,5 +361,92 @@ mod tests {
         inbox.team(TeamUpdate::default());
         inbox.publish(UiSnapshot::default());
         assert!(inbox.take().team.is_none());
+    }
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::*;
+    #[test]
+    fn burst_keeps_final_cursor_and_never_sends_second_before_reply() {
+        let mut q = VecDeque::new();
+        let mut gate = SeekGate::default();
+        for i in 0..1000 {
+            enqueue(
+                &mut q,
+                MatchSelection {
+                    id: 7,
+                    clock: Some(i as f64),
+                }
+                .command(),
+                false,
+            );
+            enqueue(&mut q, ClientCommand::Refresh, false);
+        }
+        assert_eq!(q.len(), 1);
+        let first = selection(&gate.next(&mut q).unwrap()).unwrap();
+        assert_eq!(first.clock, Some(999.));
+        gate.sent(first);
+        for i in 1000..2000 {
+            enqueue(
+                &mut q,
+                MatchSelection {
+                    id: 7,
+                    clock: Some(i as f64),
+                }
+                .command(),
+                true,
+            );
+            enqueue(&mut q, ClientCommand::Refresh, true);
+        }
+        assert!(gate.next(&mut q).is_none());
+        gate.observe(&UiSnapshot::default());
+        assert!(gate.next(&mut q).is_none());
+        let detail:MatchDetail=serde_json::from_value(serde_json::json!({"summary":{"id":7,"dota_match_id":"fixture","hero":"","mode":"","result":"","first_seen":0,"last_seen":0,"packets":1},"latest":{},"requested_clock":999.})).unwrap();
+        let ack = UiSnapshot {
+            selected: Some(detail),
+            ..Default::default()
+        };
+        gate.observe(&ack);
+        assert_eq!(
+            selection(&gate.next(&mut q).unwrap()).unwrap().clock,
+            Some(1999.)
+        );
+        assert!(q.is_empty());
+    }
+    #[test]
+    fn non_seek_commands_are_ordering_barriers_and_never_dropped() {
+        let mut q = VecDeque::new();
+        enqueue(
+            &mut q,
+            MatchSelection {
+                id: 1,
+                clock: Some(1.),
+            }
+            .command(),
+            false,
+        );
+        enqueue(&mut q, ClientCommand::SetRecording(false), false);
+        enqueue(
+            &mut q,
+            MatchSelection {
+                id: 1,
+                clock: Some(2.),
+            }
+            .command(),
+            false,
+        );
+        enqueue(
+            &mut q,
+            MatchSelection { id: 2, clock: None }.command(),
+            false,
+        );
+        assert_eq!(q.len(), 3);
+        assert_eq!(selection(&q.pop_front().unwrap()).unwrap().clock, Some(1.));
+        assert!(matches!(
+            q.pop_front(),
+            Some(ClientCommand::SetRecording(false))
+        ));
+        assert_eq!(selection(&q.pop_front().unwrap()).unwrap().id, 2);
     }
 }

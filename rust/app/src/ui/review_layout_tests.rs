@@ -2470,3 +2470,26 @@ fn desktop_match_dashboard_fits_without_scrolling() {
         }
     }
 }
+
+#[test]
+fn native_stale_seek_responses_never_replay_old_selected_frames(){
+    let (mut app,_cmd,_dir)=archived_app();
+    let ctx=egui::Context::default();
+    app.review_target=Some(MatchSelection{id:MATCH,clock:Some(850.)});
+    let mut response=app.snapshot.as_ref().unwrap().as_ref().clone();
+    response.selected.as_mut().unwrap().requested_clock=Some(780.);
+    response.selected.as_mut().unwrap().packet_id=27;
+    app.rx.test_publish(response.clone());
+    app.receive(&ctx);
+    assert_eq!(app.snapshot.as_ref().unwrap().selected.as_ref().unwrap().packet_id,25);
+    response.selected.as_mut().unwrap().requested_clock=Some(850.);
+    response.selected.as_mut().unwrap().packet_id=40;
+    app.rx.test_publish(response.clone());
+    app.receive(&ctx);
+    assert_eq!(app.snapshot.as_ref().unwrap().selected.as_ref().unwrap().packet_id,40);
+    response.selected.as_mut().unwrap().requested_clock=Some(790.);
+    response.selected.as_mut().unwrap().packet_id=28;
+    app.rx.test_publish(response);
+    app.receive(&ctx);
+    assert_eq!(app.snapshot.as_ref().unwrap().selected.as_ref().unwrap().packet_id,40);
+}

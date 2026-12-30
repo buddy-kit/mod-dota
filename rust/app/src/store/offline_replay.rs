@@ -113,7 +113,7 @@ struct Frame {
     clock: i64,
     raw: Value,
 }
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Index {
     #[serde(default)]
     tracks: dota_review::replay_tracks::Tracks,
@@ -833,140 +833,234 @@ pub(crate) fn reset(db: &Connection, id: i64) -> Result<()> {
     )?;
     Ok(())
 }
-pub(crate) fn apply(db: &Connection, detail: &mut MatchDetail) -> Result<()> {
-    let id = detail.summary.id;
-    detail.summary.offline_replay = status(db, id)?;
-    detail.summary.offline_replay_progress = progress(id, detail.summary.offline_replay);
-    if detail.summary.offline_replay != OfflineReplayStatus::Ready {
-        return Ok(());
+fn nearest_graph(
+    points: &[dota_review::GraphSample],
+    clock: f64,
+    sorted: bool,
+) -> Option<&dota_review::GraphSample> {
+    if !sorted || !clock.is_finite() {
+        return points
+            .iter()
+            .min_by(|a, b| (a.clock - clock).abs().total_cmp(&(b.clock - clock).abs()));
     }
-    let body: String = db.query_row(
-        "SELECT body FROM match_offline_replay WHERE match_id=?1",
-        [id],
-        |r| r.get(0),
-    )?;
-    let index: Index = serde_json::from_str(&body)?;
-    // The index was decoded for this response: move owned analytics rather
-    // than deep-cloning every trajectory and full replay chat on each seek.
-    detail.offline_stats = index.offline_stats;
-    detail.offline_chat = index.offline_chat;
-    let time = detail
-        .requested_clock
-        .or(detail.clock)
-        .unwrap_or(index.last as f64);
-    if time >= index.first as f64 && time <= index.last as f64 + 2. {
-        let blob:Option<Vec<u8>>=db.query_row("SELECT body FROM match_offline_replay_blocks WHERE match_id=?1 AND first_clock<=?2 ORDER BY first_clock DESC LIMIT 1",params![id,time],|r|r.get(0)).optional()?;
-        if let Some(blob) = blob {
-            let frames = buddy_report_blocks::decode(&blob)?;
-            let selected = frames
+    let high = points.partition_point(|p| p.clock < clock);
+    let before = high.checked_sub(1).map(|i| &points[i]);
+    let after = points.get(high);
+    match (before, after) {
+        (Some(a), Some(b)) if (a.clock - clock).abs() > (b.clock - clock).abs() => Some(b),
+        (Some(a), _) => points.get(points.partition_point(|p| p.clock < a.clock)),
+        (_, b) => b,
+    }
+}
+fn merge_graph(
+    base: Option<&dota_review::GraphSample>,
+    p: dota_review::GraphSample,
+) -> dota_review::GraphSample {
+    let Some(base) = base else {
+        return p;
+    };
+    // Replay's non-null fields win; a missing replay observation leaves the
+    // nearest GSI field untouched, exactly as the previous JSON merge.
+    dota_review::GraphSample {
+        clock: p.clock,
+        radiant_kills: p.radiant_kills.or(base.radiant_kills),
+        dire_kills: p.dire_kills.or(base.dire_kills),
+        radiant_net_worth: p.radiant_net_worth.or(base.radiant_net_worth),
+        dire_net_worth: p.dire_net_worth.or(base.dire_net_worth),
+        gpm: p.gpm.or(base.gpm),
+        xpm: p.xpm.or(base.xpm),
+        gold: p.gold.or(base.gold),
+        team_gold_lead: p.team_gold_lead.or(base.team_gold_lead),
+        kill_lead: p.kill_lead.or(base.kill_lead),
+    }
+}
+/// The imported replay is immutable at its parser-version/file stamp. Keep one
+/// match's decoded index and two neighboring frame blocks; switch/replace
+/// invalidates the cache, and no packet is ever interpolated across a gap.
+#[derive(Default)]
+pub(crate) struct SeekCache {
+    stamp: Option<(i64, i64, i64, i64)>,
+    index: Option<Index>,
+    blocks: std::collections::VecDeque<(i64, Vec<Frame>, bool)>,
+    #[cfg(test)]
+    index_reads: usize,
+    #[cfg(test)]
+    block_reads: usize,
+}
+impl SeekCache {
+    fn load(&mut self, db: &Connection, id: i64) -> Result<()> {
+        let stamp=db.query_row("SELECT match_id,version,file_size,modified_ms FROM match_offline_replay WHERE match_id=?1 AND version=?2 AND status='ready'",params![id,VERSION],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        if self.stamp != Some(stamp) {
+            let raw: String = db.query_row(
+                "SELECT body FROM match_offline_replay WHERE match_id=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            let index = serde_json::from_str(&raw)?;
+            self.stamp = Some(stamp);
+            self.index = Some(index);
+            self.blocks.clear();
+            #[cfg(test)]
+            {
+                self.index_reads += 1;
+            }
+        }
+        Ok(())
+    }
+    fn frame(&mut self, db: &Connection, id: i64, time: f64) -> Result<Option<Frame>> {
+        let first:Option<i64>=db.query_row("SELECT first_clock FROM match_offline_replay_blocks WHERE match_id=?1 AND first_clock<=?2 ORDER BY first_clock DESC LIMIT 1",params![id,time],|r|r.get(0)).optional()?;
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let block = if let Some(i) = self.blocks.iter().position(|(key, _, _)| *key == first) {
+            self.blocks.remove(i).unwrap()
+        } else {
+            let blob: Vec<u8> = db.query_row(
+                "SELECT body FROM match_offline_replay_blocks WHERE match_id=?1 AND first_clock=?2",
+                params![id, first],
+                |r| r.get(0),
+            )?;
+            let frames = buddy_report_blocks::decode(&blob)?
                 .iter()
-                .filter_map(|s| serde_json::from_str::<Frame>(s).ok())
-                .filter(|f| f.clock as f64 <= time)
-                .last();
-            if let Some(frame) = selected.filter(|f| time - f.clock as f64 <= 3.) {
+                .filter_map(|row| serde_json::from_str::<Frame>(row).ok())
+                .collect::<Vec<_>>();
+            let ordered = frames.windows(2).all(|p| p[0].clock <= p[1].clock);
+            #[cfg(test)]
+            {
+                self.block_reads += 1;
+            }
+            (first, frames, ordered)
+        };
+        let chosen = if block.2 {
+            block
+                .1
+                .partition_point(|f| f.clock as f64 <= time)
+                .checked_sub(1)
+                .and_then(|i| block.1.get(i))
+        } else {
+            block.1.iter().rev().find(|f| f.clock as f64 <= time)
+        };
+        let chosen = chosen.filter(|f| time - f.clock as f64 <= 3.).cloned();
+        self.blocks.push_back(block);
+        while self.blocks.len() > 2 {
+            self.blocks.pop_front();
+        }
+        Ok(chosen)
+    }
+    pub(crate) fn apply(&mut self, db: &Connection, detail: &mut MatchDetail) -> Result<()> {
+        let id = detail.summary.id;
+        detail.summary.offline_replay = status(db, id)?;
+        detail.summary.offline_replay_progress = progress(id, detail.summary.offline_replay);
+        if detail.summary.offline_replay != OfflineReplayStatus::Ready {
+            self.stamp = None;
+            self.index = None;
+            self.blocks.clear();
+            return Ok(());
+        }
+        self.load(db, id)?;
+        let index = self.index.as_ref().expect("loaded replay index").clone();
+        detail.offline_stats = index.offline_stats;
+        detail.offline_chat = index.offline_chat;
+        let time = detail
+            .requested_clock
+            .or(detail.clock)
+            .unwrap_or(index.last as f64);
+        if time >= index.first as f64 && time <= index.last as f64 + 2. {
+            if let Some(frame) = self.frame(db, id, time)? {
                 let team = detail.latest["player"]["team_name"].as_str();
                 if let Some(patch) = focus(frame.raw, &detail.summary.hero, team) {
-                    enrich(&mut detail.latest, patch)
+                    enrich(&mut detail.latest, patch);
                 }
             }
         }
-    }
-    dota_review::replay_tracks::apply_recent(&mut detail.latest, &index.tracks, Some(time));
-    if let Some(stats) = &mut detail.offline_stats
-        && !dota_review::replay_tracks::is_empty(&index.tracks)
-    {
-        stats.movement_tracks = index.tracks;
-    }
-    // Retain original recommendations, item sightings and mobility where replay inventory was not decoded.
-    let activity = &mut detail.activity;
-    if !index.activity.route.is_empty() {
-        activity.route = index.activity.route;
-        if index
-            .activity
-            .zones
-            .iter()
-            .any(|z| z.zone != "unclassified")
-            || !activity.zones.iter().any(|z| z.zone != "unclassified")
+        dota_review::replay_tracks::apply_recent(&mut detail.latest, &index.tracks, Some(time));
+        if let Some(stats) = &mut detail.offline_stats
+            && !dota_review::replay_tracks::is_empty(&index.tracks)
         {
-            activity.zones = index.activity.zones;
-            activity.zone_history = index.activity.zone_history;
+            stats.movement_tracks = index.tracks;
         }
-        activity.presence = index.activity.presence;
-        activity.presence_truncated = index.activity.presence_truncated;
-    }
-    // Fill/override only actual replay fields; preserve GSI-only observations.
-    let mut g: Vec<_> = detail
-        .graphs
-        .iter()
-        .filter(|p| p.clock < index.first as f64 || p.clock > index.last as f64)
-        .cloned()
-        .collect();
-    for p in index.graphs {
-        let mut v = detail
+        // Retain original recommendations, item sightings and mobility where replay inventory was not decoded.
+        let activity = &mut detail.activity;
+        if !index.activity.route.is_empty() {
+            activity.route = index.activity.route;
+            if index
+                .activity
+                .zones
+                .iter()
+                .any(|z| z.zone != "unclassified")
+                || !activity.zones.iter().any(|z| z.zone != "unclassified")
+            {
+                activity.zones = index.activity.zones;
+                activity.zone_history = index.activity.zone_history;
+            }
+            activity.presence = index.activity.presence;
+            activity.presence_truncated = index.activity.presence_truncated;
+        }
+        // Fill/override only actual replay fields; preserve GSI-only observations.
+        let mut g: Vec<_> = detail
             .graphs
             .iter()
-            .min_by(|a, b| {
-                (a.clock - p.clock)
-                    .abs()
-                    .total_cmp(&(b.clock - p.clock).abs())
-            })
-            .filter(|x| (x.clock - p.clock).abs() < 4.)
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or_else(|| json!({}));
-        merge(&mut v, &serde_json::to_value(&p)?);
-        g.push(serde_json::from_value(v)?);
-    }
-    g.sort_by(|a, b| a.clock.total_cmp(&b.clock));
-    detail.graphs = g;
-    for old in &mut detail.death_analytics.deaths {
-        if let Some(new) = index
-            .deaths
-            .deaths
-            .iter()
-            .min_by(|a, b| {
-                (a.clock - old.clock)
-                    .abs()
-                    .total_cmp(&(b.clock - old.clock).abs())
-            })
-            .filter(|d| (d.clock - old.clock).abs() <= 3.)
-        {
-            if new.gold.is_some() {
-                old.gold = new.gold;
-            }
-            if new.x.is_some() && new.y.is_some() {
-                old.x = new.x;
-                old.y = new.y;
-            }
-            for spell in &mut old.spells {
-                if let Some(source) = new
-                    .spells
-                    .iter()
-                    .find(|s| s.name == spell.name)
-                    .filter(|s| s.status != dota_review::deaths::DeathSpellStatus::Unknown)
-                {
-                    *spell = source.clone();
+            .filter(|p| p.clock < index.first as f64 || p.clock > index.last as f64)
+            .cloned()
+            .collect();
+        let sorted = detail.graphs.iter().all(|p| p.clock.is_finite())
+            && detail.graphs.windows(2).all(|p| p[0].clock <= p[1].clock);
+        for p in index.graphs {
+            let base = nearest_graph(&detail.graphs, p.clock, sorted)
+                .filter(|x| (x.clock - p.clock).abs() < 4.);
+            g.push(merge_graph(base, p));
+        }
+        g.sort_by(|a, b| a.clock.total_cmp(&b.clock));
+        detail.graphs = g;
+        for old in &mut detail.death_analytics.deaths {
+            if let Some(new) = index
+                .deaths
+                .deaths
+                .iter()
+                .min_by(|a, b| {
+                    (a.clock - old.clock)
+                        .abs()
+                        .total_cmp(&(b.clock - old.clock).abs())
+                })
+                .filter(|d| (d.clock - old.clock).abs() <= 3.)
+            {
+                if new.gold.is_some() {
+                    old.gold = new.gold;
+                }
+                if new.x.is_some() && new.y.is_some() {
+                    old.x = new.x;
+                    old.y = new.y;
+                }
+                for spell in &mut old.spells {
+                    if let Some(source) = new
+                        .spells
+                        .iter()
+                        .find(|s| s.name == spell.name)
+                        .filter(|s| s.status != dota_review::deaths::DeathSpellStatus::Unknown)
+                    {
+                        *spell = source.clone();
+                    }
                 }
             }
         }
-    }
-    for i in 0..10 {
-        if detail.combat.heroes[i]
-            .as_ref()
-            .is_none_or(|a| index.heroes[i].as_ref() == Some(a))
-        {
-            detail.combat.heroes[i] = index.heroes[i]
-                .clone()
-                .or_else(|| detail.combat.heroes[i].clone());
-            let mut v = serde_json::to_value(&detail.combat.final_stats[i])?;
-            merge(&mut v, &serde_json::to_value(&index.final_stats[i])?);
-            detail.combat.final_stats[i] = serde_json::from_value(v)?;
+        for i in 0..10 {
+            if detail.combat.heroes[i]
+                .as_ref()
+                .is_none_or(|a| index.heroes[i].as_ref() == Some(a))
+            {
+                detail.combat.heroes[i] = index.heroes[i]
+                    .clone()
+                    .or_else(|| detail.combat.heroes[i].clone());
+                let mut v = serde_json::to_value(&detail.combat.final_stats[i])?;
+                merge(&mut v, &serde_json::to_value(&index.final_stats[i])?);
+                detail.combat.final_stats[i] = serde_json::from_value(v)?;
+            }
         }
+        if index.kills.len() >= detail.combat.kills.len() {
+            detail.combat.kills = index.kills;
+        }
+        Ok(())
     }
-    if index.kills.len() >= detail.combat.kills.len() {
-        detail.combat.kills = index.kills;
-    }
-    Ok(())
 }
 
 pub(crate) struct ExportReplay {
@@ -1038,6 +1132,113 @@ impl ExportReplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seek_cache_50_enriched_scrubs_reuses_index_and_two_blocks() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE matches(id INTEGER PRIMARY KEY);INSERT INTO matches VALUES(1);",
+        )?;
+        initialize(&db)?;
+        let mut index = Index {
+            first: 0,
+            last: 3600,
+            ..Default::default()
+        };
+        for (slot, track) in index.tracks.iter_mut().enumerate() {
+            for i in 0..1800 {
+                track.push([f64::from(i) * 2., f64::from(i) + slot as f64, 1000., 1.]);
+            }
+        }
+        index.graphs = (0..240)
+            .map(|i| dota_review::GraphSample {
+                clock: f64::from(i) * 15.,
+                gold: Some(f64::from(i) * 100.),
+                ..Default::default()
+            })
+            .collect();
+        db.execute("INSERT INTO match_offline_replay(match_id,version,file_size,modified_ms,status,body) VALUES(1,?1,100,1,'ready',?2)",params![VERSION,serde_json::to_string(&index)?])?;
+        for start in [1000, 1048] {
+            let frames=(start..start+48).map(|clock|serde_json::to_string(&Frame{clock,raw:json!({"map":{"clock_time":clock},"hero":{"position":clock},"synthetic":"x".repeat(4096)})})).collect::<serde_json::Result<Vec<_>>>()?;
+            let blob = buddy_report_blocks::encode(frames.iter().map(String::as_str))?;
+            db.execute(
+                "INSERT INTO match_offline_replay_blocks VALUES(1,?1,?2,?3)",
+                params![start, start + 47, blob],
+            )?;
+        }
+        let cursors = (0..50)
+            .map(|i| 1000. + f64::from(i % 25) + (if i % 2 == 0 { 0. } else { 48. }) + 0.75)
+            .collect::<Vec<_>>();
+        let cold_at = std::time::Instant::now();
+        let (mut cold_index, mut cold_blocks) = (0, 0);
+        for &cursor in &cursors {
+            let mut cache = SeekCache::default();
+            cache.load(&db, 1)?;
+            assert_eq!(
+                cache.frame(&db, 1, cursor)?.unwrap().clock,
+                cursor.floor() as i64
+            );
+            cold_index += cache.index_reads;
+            cold_blocks += cache.block_reads;
+        }
+        let cold = cold_at.elapsed();
+        let warm_at = std::time::Instant::now();
+        let mut cache = SeekCache::default();
+        for &cursor in &cursors {
+            cache.load(&db, 1)?;
+            assert_eq!(
+                cache.frame(&db, 1, cursor)?.unwrap().clock,
+                cursor.floor() as i64
+            );
+        }
+        let warm = warm_at.elapsed();
+        eprintln!(
+            "50 synthetic enriched seeks: cold index/block reads {cold_index}/{cold_blocks} in {cold:?}; reused {}/{} in {warm:?}",
+            cache.index_reads, cache.block_reads
+        );
+        assert_eq!((cold_index, cold_blocks), (50, 50));
+        assert_eq!((cache.index_reads, cache.block_reads), (1, 2));
+        db.execute(
+            "UPDATE match_offline_replay SET modified_ms=2 WHERE match_id=1",
+            [],
+        )?;
+        cache.load(&db, 1)?;
+        cache.frame(&db, 1, 1000.)?;
+        assert_eq!((cache.index_reads, cache.block_reads), (2, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_graph_merge_matches_previous_nearest_and_json_semantics() -> Result<()> {
+        let points = (0..1000)
+            .map(|i| dota_review::GraphSample {
+                clock: f64::from(i) * 2.,
+                gold: Some(f64::from(i)),
+                gpm: Some(100.),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        for i in 0..2000 {
+            let clock = f64::from(i);
+            let old = points
+                .iter()
+                .min_by(|a, b| (a.clock - clock).abs().total_cmp(&(b.clock - clock).abs()));
+            let new = nearest_graph(&points, clock, true);
+            assert_eq!(old, new);
+            let replay = dota_review::GraphSample {
+                clock,
+                gpm: Some(300.),
+                ..Default::default()
+            };
+            let mut value = serde_json::to_value(old.unwrap())?;
+            merge(&mut value, &serde_json::to_value(&replay)?);
+            assert_eq!(
+                merge_graph(new, replay),
+                serde_json::from_value::<dota_review::GraphSample>(value)?
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn replay_progress_is_monotonic_and_never_reaches_ready_early() {
         assert_eq!(tick_percentage(0, 1000), Some(0));
