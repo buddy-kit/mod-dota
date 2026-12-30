@@ -634,6 +634,369 @@ pub(super) fn purchases(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons, ab
         }
     }
 }
+/// Use exactly the opening-lane assignment already used by the table. A
+/// missing participant observation is not zero, and a lane without a measured
+/// participant from each side is not evidence of a lead.
+fn lane_members(s: &OfflineStats, lane: usize) -> [Vec<usize>; 2] {
+    std::array::from_fn(|team| {
+        (team * 5..team * 5 + 5)
+            .filter(|i| lane_slot(s, *i) == Some(lane))
+            .collect()
+    })
+}
+fn lane_net(sample: &crate::advanced_stats::Progress, members: &[usize]) -> Option<u64> {
+    if members.is_empty() {
+        return None;
+    }
+    members
+        .iter()
+        .try_fold(0u64, |sum, &i| sum.checked_add(sample.players[i].net?))
+}
+fn lane_lead(sample: &crate::advanced_stats::Progress, members: &[Vec<usize>; 2]) -> Option<i128> {
+    Some(i128::from(lane_net(sample, &members[0])?) - i128::from(lane_net(sample, &members[1])?))
+}
+fn lane_lead_series(
+    s: &OfflineStats,
+    members: &[Vec<usize>; 2],
+    end: f64,
+) -> Vec<(f64, Option<i128>)> {
+    s.advanced
+        .progress
+        .iter()
+        .filter(|p| p.clock.is_finite() && (0.0..=end).contains(&p.clock))
+        .map(|p| (p.clock, lane_lead(p, members)))
+        .collect()
+}
+fn lane_delta_label(value: i128) -> String {
+    if value == 0 {
+        "0".into()
+    } else {
+        format!(
+            "{}{}",
+            if value > 0 { "+" } else { "-" },
+            number_text(value.unsigned_abs().min(u64::MAX as u128) as u64)
+        )
+    }
+}
+fn lane_segment(p: &egui::Painter, a: egui::Pos2, av: i128, b: egui::Pos2, bv: i128, zero: f32) {
+    let color = |v| if v >= 0 { RADIANT } else { DIRE };
+    let draw = |a: egui::Pos2, b: egui::Pos2, color: Color32| {
+        p.add(egui::Shape::convex_polygon(
+            vec![pos2(a.x, zero), a, b, pos2(b.x, zero)],
+            color.gamma_multiply(0.36),
+            Stroke::NONE,
+        ));
+        p.line_segment([a, b], Stroke::new(1.4_f32, color));
+    };
+    if (av < 0 && bv > 0) || (av > 0 && bv < 0) {
+        let t = (av.unsigned_abs() as f64 / (av.unsigned_abs() as f64 + bv.unsigned_abs() as f64))
+            as f32;
+        let cross = pos2(a.x + (b.x - a.x) * t, zero);
+        draw(a, cross, color(av));
+        draw(cross, b, color(bv));
+    } else {
+        draw(a, b, color(if av == 0 { bv } else { av }));
+    }
+}
+fn lane_lead_chart(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    members: &[Vec<usize>; 2],
+    lane: usize,
+    at: f64,
+    end: f64,
+) {
+    let points = lane_lead_series(s, members, end);
+    let scale = points
+        .iter()
+        .filter_map(|(_, v)| v.map(|n| n.unsigned_abs() as f64))
+        .fold(0., f64::max)
+        .max(1.);
+    let scale = scale * 1.08;
+    let (r, response) = ui.allocate_exact_size(
+        vec2(ui.available_width().max(1.), 68.),
+        egui::Sense::hover(),
+    );
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 3., theme::INK);
+    let title =
+        egui::Rect::from_min_size(r.min + vec2(4., 1.), vec2((r.width() - 8.).max(1.), 13.));
+    bar_label(
+        &p,
+        title,
+        "Net worth lead",
+        egui::FontId::proportional(11.),
+        theme::PAPER,
+        false,
+    );
+    let gutter = 29_f32.min(r.width() * 0.28);
+    let plot = egui::Rect::from_min_max(r.min + vec2(gutter, 17.), r.max - vec2(4., 13.));
+    let zero = plot.center().y;
+    let x = |clock: f64| plot.left() + plot.width() * (clock / end.max(1.)).clamp(0., 1.) as f32;
+    let y = |value: i128| zero - (value as f64 / scale) as f32 * plot.height() * 0.5;
+    let mut previous: Option<(f64, i128)> = None;
+    let mut measured = 0usize;
+    for &(clock, lead) in &points {
+        let Some(lead) = lead else {
+            previous = None;
+            continue;
+        };
+        let current = pos2(x(clock), y(lead));
+        if let Some((old, av)) = previous.filter(|(old, _)| clock > *old && clock - *old <= 15.) {
+            lane_segment(&p, pos2(x(old), y(av)), av, current, lead, zero);
+        } else {
+            p.circle_filled(current, 1.8, if lead >= 0 { RADIANT } else { DIRE });
+        }
+        previous = Some((clock, lead));
+        measured += 1;
+    }
+    p.hline(
+        plot.x_range(),
+        zero,
+        Stroke::new(0.8_f32, theme::PAPER.gamma_multiply(0.6)),
+    );
+    let font = egui::FontId::monospace(9.);
+    for (label, yy, color) in [
+        (lane_delta_label(scale as i128), plot.top(), RADIANT),
+        ("0".into(), zero, theme::PAPER),
+        (lane_delta_label(-(scale as i128)), plot.bottom(), DIRE),
+    ] {
+        if measured == 0 && label != "0" {
+            continue;
+        }
+        p.with_clip_rect(egui::Rect::from_min_max(
+            r.min + vec2(0., 13.),
+            pos2(plot.left() - 1., r.bottom() - 10.),
+        ))
+        .text(
+            pos2(plot.left() - 3., yy),
+            Align2::RIGHT_CENTER,
+            label,
+            font.clone(),
+            color,
+        );
+    }
+    p.text(
+        pos2(plot.left(), r.bottom() - 2.),
+        Align2::LEFT_BOTTOM,
+        "0:00",
+        font.clone(),
+        theme::PAPER,
+    );
+    p.text(
+        pos2(plot.right(), r.bottom() - 2.),
+        Align2::RIGHT_BOTTOM,
+        crate::clock_label(end),
+        font,
+        theme::PAPER,
+    );
+    if at >= 0. && at <= end && measured > 0 {
+        p.vline(x(at), plot.y_range(), Stroke::new(0.8_f32, theme::GOLD));
+    }
+    if measured == 0 {
+        bar_label(
+            &p,
+            plot,
+            "No lane data",
+            egui::FontId::proportional(10.),
+            theme::PAPER.gamma_multiply(0.7),
+            false,
+        );
+        response.on_hover_text(
+            "No complete measured net worth for both assigned sides during opening lanes.",
+        );
+    } else if let Some(mouse) = response.hover_pos().filter(|pos| plot.contains(*pos)) {
+        let clock = f64::from((mouse.x - plot.left()) / plot.width()) * end;
+        let near = points
+            .iter()
+            .min_by(|a, b| (a.0 - clock).abs().total_cmp(&(b.0 - clock).abs()));
+        if let Some(&(t, Some(value))) = near.filter(|p| (p.0 - clock).abs() <= 10.) {
+            response.on_hover_text(format!(
+                "{} · {} net worth\nRadiant positive · Dire negative\nOpening-lane participants",
+                crate::clock_label(t),
+                lane_delta_label(value)
+            ));
+        } else {
+            response.on_hover_text("No complete recorded observation at this time");
+        }
+    } else {
+        response.on_hover_text("Measured opening-lane net worth: Radiant positive, Dire negative; missing data breaks the line.");
+    }
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(("lane-lead-chart", lane)),
+            (r, plot, zero, measured),
+        )
+    });
+    #[cfg(not(test))]
+    let _ = lane;
+}
+fn lane_card_stats(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    sample: &crate::advanced_stats::Progress,
+    members: &[Vec<usize>; 2],
+) {
+    let width = ui.available_width().max(1.);
+    let totals = [lane_net(sample, &members[0]), lane_net(sample, &members[1])];
+    let labels = totals.map(option);
+    let value_width = bar_value_width(ui, labels.iter().cloned()).min(width * 0.45);
+    for (team, color) in [(0, RADIANT), (1, DIRE)] {
+        let (r, _) = ui.allocate_exact_size(vec2(width, 19.), egui::Sense::hover());
+        let p = ui.painter_at(r);
+        let count = members[team].len().max(1);
+        let gap = 3_f32.min(width * 0.02);
+        let icon_w = ((width - value_width - gap * count as f32) / count as f32).clamp(1., 28.);
+        for (j, &slot) in members[team].iter().enumerate() {
+            let art = egui::Rect::from_min_size(
+                r.min + vec2(j as f32 * (icon_w + gap), 1.),
+                vec2(icon_w, 17.),
+            );
+            if let Some(tex) = s.players[slot]
+                .hero
+                .as_deref()
+                .and_then(|h| icons.get(ui.ctx(), "heroes", h))
+            {
+                crate::icons::paint_fitted(&p, art, &tex, Color32::WHITE);
+            } else {
+                p.rect_filled(art, 2., color.gamma_multiply(0.45));
+            }
+            ui.interact(
+                art,
+                ui.id().with(("lane-portrait", slot)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(
+                s.players[slot]
+                    .hero
+                    .as_deref()
+                    .map(human_name)
+                    .unwrap_or_else(|| format!("#{}", slot + 1)),
+            );
+        }
+        let value = egui::Rect::from_min_max(pos2(r.right() - value_width, r.top()), r.max);
+        bar_label(
+            &p,
+            value,
+            &labels[team],
+            egui::FontId::monospace(11.),
+            color,
+            true,
+        );
+        ui.interact(
+            value,
+            ui.id().with(("lane-total", team)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(format!(
+            "{}: {}",
+            if team == 0 { "Radiant" } else { "Dire" },
+            labels[team]
+        ));
+    }
+    let delta = lane_lead(sample, members);
+    let (label, color) = delta.map_or(
+        (
+            "Lead unavailable".to_owned(),
+            theme::PAPER.gamma_multiply(0.65),
+        ),
+        |n| {
+            (
+                format!(
+                    "{} {}",
+                    if n > 0 {
+                        "Radiant"
+                    } else if n < 0 {
+                        "Dire"
+                    } else {
+                        "Even"
+                    },
+                    number_text(n.unsigned_abs().min(u64::MAX as u128) as u64)
+                ),
+                if n > 0 {
+                    RADIANT
+                } else if n < 0 {
+                    DIRE
+                } else {
+                    theme::PAPER
+                },
+            )
+        },
+    );
+    let (r, response) = ui.allocate_exact_size(vec2(width, 17.), egui::Sense::hover());
+    bar_label(
+        ui.painter(),
+        r,
+        &label,
+        egui::FontId::proportional(12.),
+        color,
+        false,
+    );
+    response.on_hover_text(label);
+}
+fn lane_cards(
+    ui: &mut Ui,
+    s: &OfflineStats,
+    icons: &mut dyn Icons,
+    sample: &crate::advanced_stats::Progress,
+    at: f64,
+    last: f64,
+) {
+    let mut draw = |ui: &mut Ui| {
+        ui.columns(3, |cols| {
+            for (lane, ui) in cols.iter_mut().enumerate() {
+                let members = lane_members(s, lane);
+                stats_surface().inner_margin(5.).show(ui, |ui| {
+                    ui.label(RichText::new(tr(ui, lane_name(lane))).strong());
+                    let width = ui.available_width().max(1.);
+                    if width >= 245. {
+                        let gap = ui.spacing().item_spacing.x;
+                        let left = (width * 0.45).clamp(115., 154.);
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(left, 0.),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(left);
+                                    lane_card_stats(ui, s, icons, sample, &members);
+                                },
+                            );
+                            let right = (width - left - gap).max(1.);
+                            ui.allocate_ui_with_layout(
+                                vec2(right, 0.),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(right);
+                                    lane_lead_chart(ui, s, &members, lane, at, last.min(600.));
+                                },
+                            );
+                        });
+                    } else {
+                        lane_card_stats(ui, s, icons, sample, &members);
+                        lane_lead_chart(ui, s, &members, lane, at, last.min(600.));
+                    }
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new(("lane-card", lane)), ui.min_rect())
+                    });
+                });
+            }
+        })
+    };
+    if ui.available_width() < 470. {
+        egui::ScrollArea::horizontal()
+            .id_salt("lane-cards-scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(470.);
+                draw(ui);
+            });
+    } else {
+        draw(ui);
+    }
+}
 pub(super) fn laning(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Option<f64> {
     section(
         ui,
@@ -663,45 +1026,26 @@ pub(super) fn laning(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) -> Op
                 ui.separator();
                 ui.weak("Later:");
             }
-            crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut at, t, format!("{m}m"));
+            crate::review_tabs::select(
+                ui,
+                crate::review_tabs::Level::Filter,
+                &mut at,
+                t,
+                format!("{m}m"),
+            );
         }
-        crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut at, last, format!("End {}", crate::clock_label(last)));
+        crate::review_tabs::select(
+            ui,
+            crate::review_tabs::Level::Filter,
+            &mut at,
+            last,
+            format!("End {}", crate::clock_label(last)),
+        );
     });
     ui.data_mut(|d| d.insert_temp(id, at));
     let sample = s.advanced.at(at)?;
     if s.advanced.lane_known {
-        ui.columns(3, |cols| {
-            for (lane, ui) in cols.iter_mut().enumerate() {
-                stats_surface().inner_margin(5.).show(ui, |ui| {
-                    ui.label(RichText::new(tr(ui, lane_name(lane))).strong());
-                    let sums: [u64; 2] = std::array::from_fn(|team| {
-                        (team * 5..team * 5 + 5)
-                            .filter(|i| lane_slot(s, *i) == Some(lane))
-                            .filter_map(|i| sample.players[i].net)
-                            .sum()
-                    });
-                    ui.horizontal(|ui| {
-                        for (team, color) in [(0, RADIANT), (1, DIRE)] {
-                            for i in
-                                (team * 5..team * 5 + 5).filter(|i| lane_slot(s, *i) == Some(lane))
-                            {
-                                portrait(ui, s, i, icons, vec2(28., 19.));
-                            }
-                            ui.colored_label(color, number_text(sums[team]));
-                        }
-                    });
-                    let delta = sums[0] as i64 - sums[1] as i64;
-                    ui.colored_label(
-                        if delta >= 0 { RADIANT } else { DIRE },
-                        format!(
-                            "{} {}",
-                            if delta >= 0 { "Radiant" } else { "Dire" },
-                            number_text(delta.unsigned_abs())
-                        ),
-                    );
-                });
-            }
-        });
+        lane_cards(ui, s, icons, sample, at, last);
     }
     stats_surface().inner_margin(5.).show(ui, |ui| {
         let v = |p: &ProgressPlayer, col| match col {
@@ -2056,7 +2400,8 @@ pub(super) fn advancement(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) 
         let plot = egui::Rect::from_min_max(r.min + vec2(38., 8.), r.max - vec2(20., 25.));
         #[cfg(test)]
         if left {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ranked-progress-plot"), plot));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("ranked-progress-plot"), plot));
         }
         let x = |t: f64| plot.left() + plot.width() * ((t - start) / (end - start)) as f32;
         let y = |v: u64| plot.bottom() - plot.height() * v as f32 / max as f32;
@@ -2107,8 +2452,17 @@ pub(super) fn advancement(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) 
                 Stroke::new(1.0_f32, theme::GOLD),
             );
             ranked_graph_tooltip(
-                ui, &painter, r, cursor, point.clock, s, icons, false,
-                (0..10).filter_map(|i| v(&point.players[i]).map(|n| (i, n))).collect(),
+                ui,
+                &painter,
+                r,
+                cursor,
+                point.clock,
+                s,
+                icons,
+                false,
+                (0..10)
+                    .filter_map(|i| v(&point.players[i]).map(|n| (i, n)))
+                    .collect(),
             );
             if response.clicked() {
                 seek = Some(point.clock);
@@ -2547,5 +2901,213 @@ mod source_bar_tests {
         draw(0.21, vec![press(at, false)]);
         assert_eq!(total(0), (100, 200));
         assert_eq!(total(5), (200, 200));
+    }
+}
+
+#[cfg(test)]
+mod lane_lead_tests {
+    use super::*;
+    use crate::advanced_stats::Progress;
+    struct NoIcons;
+    impl Icons for NoIcons {
+        fn get(&mut self, _: &egui::Context, _: &str, _: &str) -> Option<egui::TextureHandle> {
+            None
+        }
+    }
+    fn fixture() -> OfflineStats {
+        let mut s = OfflineStats::default();
+        s.advanced.lane_known = true;
+        s.last_clock = Some(800.);
+        // Top: two Radiant vs one Dire. Mid and bottom each one per side.
+        for (i, lane) in [(0, 0), (1, 0), (2, 1), (3, 2), (5, 0), (6, 1), (7, 2)] {
+            s.advanced.lane_seconds[i][lane] = 300;
+            s.players[i].hero = Some("keeper_of_the_light".into());
+        }
+        s.players[4].hero = Some("axe".into()); // not assigned to any lane
+        for (clock, net0, net1, net5) in [
+            (0., Some(100), Some(100), Some(300)),
+            (5., Some(300), Some(200), Some(300)),
+            (10., None, Some(300), Some(300)),
+            (15., Some(100), Some(100), Some(500)),
+            (20., Some(400), Some(400), Some(500)),
+            (600., Some(500), Some(400), Some(500)),
+            (605., Some(8000), Some(400), Some(1)),
+        ] {
+            let mut p = Progress {
+                clock,
+                ..Default::default()
+            };
+            p.players[0].net = net0;
+            p.players[1].net = net1;
+            p.players[5].net = net5;
+            for i in [2, 3, 6, 7] {
+                p.players[i].net = Some(100 + clock as u64);
+            }
+            p.players[4].net = Some(999999);
+            s.advanced.progress.push(p);
+        }
+        s
+    }
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "fixture".into(),
+            egui::FontData::from_static(include_bytes!(
+                "../../app/assets/cormorant-sc/CormorantSC-SemiBold.ttf"
+            ))
+            .into(),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "fixture".into());
+        }
+        ctx.set_fonts(fonts);
+        ctx
+    }
+    #[test]
+    fn lane_lead_requires_observed_cohorts_and_limits_opening_interval() {
+        let s = fixture();
+        let members = lane_members(&s, 0);
+        assert_eq!(members, [vec![0, 1], vec![5]]);
+        let points = lane_lead_series(&s, &members, 600.);
+        assert_eq!(
+            points,
+            vec![
+                (0., Some(-100)),
+                (5., Some(200)),
+                (10., None),
+                (15., Some(-300)),
+                (20., Some(300)),
+                (600., Some(400))
+            ]
+        );
+        assert!(lane_lead(&s.advanced.progress[0], &[vec![0], vec![]]).is_none());
+        assert_eq!(lane_net(&s.advanced.progress[2], &members[0]), None);
+    }
+    #[test]
+    fn actual_lane_graph_renders_both_signs_centered_and_breaks_missing_samples() {
+        let s = fixture();
+        let members = lane_members(&s, 0);
+        let ctx = context();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(340., 150.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| lane_lead_chart(ui, &s, &members, 0, 15., 600.));
+            },
+        );
+        let (_, plot, zero, measured): (egui::Rect, egui::Rect, f32, usize) = ctx.data(|d| {
+            d.get_temp(egui::Id::new(("lane-lead-chart", 0usize)))
+                .unwrap()
+        });
+        assert!((zero - plot.center().y).abs() < 0.001);
+        assert_eq!(measured, 5);
+        let mut signed = Vec::new();
+        for shape in output.shapes {
+            if let egui::Shape::Path(path) = shape.shape {
+                if path.fill == RADIANT.gamma_multiply(0.36)
+                    || path.fill == DIRE.gamma_multiply(0.36)
+                {
+                    signed.push(path);
+                }
+            }
+        }
+        assert!(
+            signed
+                .iter()
+                .any(|p| p.fill == RADIANT.gamma_multiply(0.36))
+        );
+        assert!(signed.iter().any(|p| p.fill == DIRE.gamma_multiply(0.36)));
+        // Missing t=10 and the gap 20..600 never create a spanning polygon.
+        let x = |t: f32| plot.left() + plot.width() * t / 600.;
+        for shape in signed {
+            let lo = shape
+                .points
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::INFINITY, f32::min);
+            let hi = shape
+                .points
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(!(lo < x(10.) && hi > x(10.)));
+            assert!(!(lo < x(300.) && hi > x(300.)));
+        }
+        let empty = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(340., 150.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    lane_lead_chart(ui, &s, &[vec![0], vec![]], 0, 15., 600.)
+                });
+            },
+        );
+        assert!(!empty.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Path(path) if path.fill==RADIANT.gamma_multiply(0.36)||path.fill==DIRE.gamma_multiply(0.36))));
+        assert_eq!(
+            ctx.data(|d| d
+                .get_temp::<(egui::Rect, egui::Rect, f32, usize)>(egui::Id::new((
+                    "lane-lead-chart",
+                    0usize
+                )))
+                .unwrap())
+                .3,
+            0
+        );
+    }
+    #[test]
+    fn laning_cards_contain_actual_graphs_at_wide_and_narrow_widths() {
+        let s = fixture();
+        for width in [390., 1200.] {
+            let ctx = context();
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            pos2(0., 0.),
+                            vec2(width, 700.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            laning(ui, &s, &mut NoIcons);
+                        });
+                    },
+                );
+            }
+            for lane in 0..3usize {
+                let card = ctx.data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new(("lane-card", lane)))
+                        .unwrap()
+                });
+                let (chart, plot, _, _) = ctx.data(|d| {
+                    d.get_temp::<(egui::Rect, egui::Rect, f32, usize)>(egui::Id::new((
+                        "lane-lead-chart",
+                        lane,
+                    )))
+                    .unwrap()
+                });
+                assert!(
+                    card.expand(1.).contains_rect(chart),
+                    "card {card:?} chart {chart:?}"
+                );
+                assert!(plot.height() >= 35. && plot.width() >= 70.);
+                if width > 900. {
+                    assert!(chart.left() > card.left() + 100.);
+                } else {
+                    assert!((chart.left() - card.left()).abs() < 1.);
+                }
+            }
+        }
     }
 }
