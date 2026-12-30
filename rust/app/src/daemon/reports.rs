@@ -127,12 +127,11 @@ impl Reports {
         app.team.flush(Some(delivery.draft.match_id)).await?;
         let db = self.db.clone();
         let archive = app.dir.join("matches.sqlite3");
-        let nickname = app.party.snapshot().nickname;
         let record = delivery.clone();
         let bytes = tokio::task::spawn_blocking(move || {
             prepare(&db, &record, || {
                 let draft = &record.draft;
-                let mut report = crate::report_export::export(
+                let report = crate::report_export::export(
                     &archive,
                     draft.match_id,
                     draft.cursor,
@@ -140,7 +139,6 @@ impl Reports {
                     &draft.comment,
                     draft.include_chat,
                 )?;
-                report.nickname = nickname;
                 dk2b_report_wire::encode(&report)
             })
         })
@@ -155,7 +153,7 @@ impl Reports {
         let endpoint = app.party.report_endpoint().await?;
         let mut last_update = std::time::Instant::now();
         target
-            .upload_with_progress(&endpoint, &bytes, &delivery.draft.report_id, |sent| {
+            .upload_profile_with_progress(&endpoint, &bytes, &delivery.draft.report_id, |sent| {
                 if sent == bytes.len() || last_update.elapsed() >= Duration::from_millis(100) {
                     self.view.send_modify(|view| {
                         if let Some(record) = view {

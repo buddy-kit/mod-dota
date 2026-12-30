@@ -4,15 +4,13 @@ use serde_json::Value;
 mod build_purpose;
 pub use build_purpose::BuildPurpose;
 
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartySnapshot {
     /// Round-trip time of the latest successful regular sync, in milliseconds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sync_ms: std::collections::BTreeMap<String, u64>,
-    #[serde(default)]
-    pub invisible: bool,
     #[serde(default)]
     pub local_game: Option<NetworkGame>,
     #[serde(default)]
@@ -21,23 +19,10 @@ pub struct PartySnapshot {
     #[serde(default)]
     pub opponent_stats: Vec<NetworkGame>,
     pub endpoint_id: String,
-    #[serde(default)]
-    pub invite_code: Option<String>,
-    #[serde(default)]
-    pub invite_expires: u64,
-    #[serde(default)]
-    pub invite_pending: bool,
-    #[serde(default)]
-    pub invite_error: Option<String>,
     pub nickname: String,
     #[serde(default)]
     pub avatar_hash: Option<String>,
-    pub party_id: Option<String>,
     pub contacts: Vec<PartyPeer>,
-    /// Remote members only. This endpoint is described by the fields above.
-    pub members: Vec<PartyPeer>,
-    pub incoming: Vec<PartyPeer>,
-    pub outgoing: Vec<PartyPeer>,
     pub error: Option<String>,
 }
 
@@ -50,7 +35,6 @@ pub struct PartyPeer {
     #[serde(default)]
     pub avatar_hash: Option<String>,
     pub online: bool,
-    pub probe: Option<PartyProbe>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,34 +85,6 @@ impl NetworkGame {
             && matches!(self.team.as_str(), "radiant" | "dire")
             && self.clock.unsigned_abs() <= 1_000_000
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PartyProbe {
-    pub requested_at: i64,
-    pub completed_at: Option<i64>,
-    pub version: Option<String>,
-    pub rtt_ms: Option<u64>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", content = "value", rename_all = "snake_case")]
-pub enum PartyCommand {
-    PublishInviteCode,
-    RequestContact(String),
-    AcceptContact(String),
-    DeclineContact(String),
-    SetInvisible(bool),
-    AddContact(String),
-    ForgetContact(String),
-    Invite(String),
-    Accept(String),
-    Decline(String),
-    Leave,
-    SetNickname(String),
-    Ping(String),
-    RotateIdentity,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -553,7 +509,6 @@ pub enum ClientCommand {
         match_id: i64,
         cursor: ReviewCursor,
     },
-    Party(PartyCommand),
     SetLanguage(crate::i18n::Language),
     SelectBuildIntent {
         match_id: i64,

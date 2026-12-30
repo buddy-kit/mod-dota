@@ -95,7 +95,7 @@ pub(super) fn archived_app() -> (BuddyApp, Receiver<ClientCommand>, tempfile::Te
         snapshot: Some(std::sync::Arc::new(snapshot)),
         config: AiConfig::default(),
         tab: Tab::History,
-        party_ui: Default::default(),
+        shared_export: Default::default(),
         pending_language: None,
         overlay: false,
         overlay_viewport: None,
@@ -223,11 +223,6 @@ fn frame_at(
         |ctx| {
             egui::TopBottomPanel::top("header").show(ctx, |ui| app.top_bar(ui));
             app.status_bar(ctx);
-            if let Some(snapshot) = app.snapshot.clone()
-                && let Some(command) = app.party_ui.footer(ctx, &snapshot.party, &mut app.icons)
-            {
-                app.send(ClientCommand::Party(command));
-            }
             egui::CentralPanel::default().show(ctx, |ui| match app.tab {
                 Tab::OverlayEditor => app.overlay_editor_page(ui),
                 Tab::History => app.history(ui),
@@ -1043,40 +1038,6 @@ fn hud_last_players_mana_clears_the_purchase_heading() {
     }
 }
 
-#[test]
-fn idle_hud_lists_self_first_without_redundant_labels_or_offline_contacts() {
-    use crate::model::PartyPeer;
-    let (mut app, _commands, _dir) = archived_app();
-    for compact in [true, false] {
-        app.prefs.compact = compact;
-        let s = std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap());
-        s.live = None;
-        s.party.endpoint_id = "self".into();
-        s.party.nickname = "Local".into();
-        s.party.invisible = true;
-        s.party.contacts = [("Other", true), ("Hidden", false)]
-            .map(|(name, online)| PartyPeer {
-                endpoint_id: name.into(),
-                nickname: name.into(),
-                online,
-                ..Default::default()
-            })
-            .into();
-        let size = egui::vec2(480., 400.);
-        let hud = overlay_layout(&egui::Context::default(), &mut app, size, vec![]);
-        let me = visible(&hud.labels, "Local", size).rect;
-        let peer = visible(&hud.labels, "Other", size).rect;
-        assert!(me.bottom() < peer.top());
-        assert!(
-            !hud.labels
-                .iter()
-                .any(|l| l.text.contains("Online contacts") || l.text.contains("· You"))
-        );
-        assert!((me.left() - peer.left()).abs() < 1.);
-        assert!((peer.center().y - me.center().y - 24.).abs() < 1.);
-        assert!(!hud.labels.iter().any(|l| l.text.contains("Hidden")));
-    }
-}
 
 #[test]
 fn teammate_cooldown_repaints_without_a_plan_and_archive_uses_its_own_view() {
@@ -1203,265 +1164,9 @@ fn overlay_drag_starts_on_dashboard_text_empty_space_and_frame_padding() {
     );
 }
 
-#[test]
-fn compact_network_footer_accepts_contacts_and_hides_invisible_match_members() {
-    use crate::model::{NetworkGame, PartyCommand, PartyPeer};
-    let (mut app, commands, _directory) = archived_app();
-    let size = egui::vec2(640., 480.);
-    let ctx = egui::Context::default();
-    let peer = PartyPeer {
-        endpoint_id: "peer-b".into(),
-        nickname: "Nova".into(),
-        online: true,
-        ..Default::default()
-    };
-    let p = &mut std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap()).party;
-    p.endpoint_id = "peer-a".into();
-    p.nickname = "Atlas".into();
-    p.incoming.push(peer.clone());
-    frame(&ctx, &mut app, size, vec![]);
-    let page = frame(&ctx, &mut app, size, vec![]);
-    let inbox = format!("{}  Contacts", crate::phosphor::glyph("users"));
-    click(
-        &ctx,
-        &mut app,
-        size,
-        visible(&page, &inbox, size).rect.center(),
-    );
-    let popup = frame(&ctx, &mut app, size, vec![]);
-    visible(&popup, "Nova", size);
-    click(
-        &ctx,
-        &mut app,
-        size,
-        visible(&popup, crate::phosphor::glyph("check"), size)
-            .rect
-            .center(),
-    );
-    assert!(commands.try_iter().any(
-        |cmd| matches!(cmd,ClientCommand::Party(PartyCommand::AcceptContact(id)) if id=="peer-b")
-    ));
-    frame(
-        &ctx,
-        &mut app,
-        size,
-        vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Default::default(),
-        }],
-    );
-    let p = &mut std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap()).party;
-    p.incoming.clear();
-    p.contacts.push(peer.clone());
-    p.match_members.push(peer);
-    p.contacts.push(PartyPeer {
-        endpoint_id: "hidden".into(),
-        nickname: "HiddenPlayer".into(),
-        online: false,
-        game: Some(NetworkGame {
-            match_id: "123".into(),
-            hero: "npc_dota_hero_axe".into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    frame(&ctx, &mut app, size, vec![]);
-    let footer = frame(&ctx, &mut app, size, vec![]);
-    visible(&footer, "1/2", size);
-    assert!(
-        !footer
-            .iter()
-            .any(|l| l.text.contains("HiddenPlayer") || l.text == "2/5" || l.text == "Leave party")
-    );
-}
 
-#[test]
-fn contact_rows_remove_the_selected_online_or_offline_id() {
-    use crate::model::{PartyCommand, PartyPeer};
-    let (mut app, commands, _directory) = archived_app();
-    let size = egui::vec2(640., 480.);
-    let ctx = egui::Context::default();
-    let party = &mut std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap()).party;
-    for (id, online) in [("Nova", true), ("Atlas", false)] {
-        party.contacts.push(PartyPeer {
-            endpoint_id: id.into(),
-            nickname: id.into(),
-            online,
-            ..Default::default()
-        });
-    }
-    frame(&ctx, &mut app, size, vec![]);
-    let page = frame(&ctx, &mut app, size, vec![]);
-    let contacts = format!("{}  Contacts", crate::phosphor::glyph("users"));
-    click(
-        &ctx,
-        &mut app,
-        size,
-        visible(&page, &contacts, size).rect.center(),
-    );
-    let delete = crate::phosphor::glyph("trash");
-    for id in ["Nova", "Atlas"] {
-        frame(&ctx, &mut app, size, vec![]);
-        let popup = frame(&ctx, &mut app, size, vec![]);
-        let name = visible(&popup, id, size).rect;
-        let action = popup
-            .iter()
-            .filter(|l| l.text == delete && l.clip.contains_rect(l.rect))
-            .min_by(|a, b| {
-                (a.rect.center().y - name.center().y)
-                    .abs()
-                    .total_cmp(&(b.rect.center().y - name.center().y).abs())
-            })
-            .unwrap();
-        click(&ctx, &mut app, size, action.rect.center());
-        assert!(
-            matches!(commands.try_recv(), Ok(ClientCommand::Party(PartyCommand::ForgetContact(peer))) if peer == id)
-        );
-        std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap())
-            .party
-            .contacts
-            .retain(|p| p.endpoint_id != id);
-        assert!(
-            !frame(&ctx, &mut app, size, vec![])
-                .iter()
-                .any(|l| l.text == id)
-        );
-    }
-}
 
-#[test]
-fn visibility_changes_before_network_ack_and_keeps_the_control_in_place() {
-    let (mut app, commands, _directory) = archived_app();
-    let ctx = egui::Context::default();
-    let size = egui::vec2(640., 480.);
-    frame(&ctx, &mut app, size, vec![]);
-    let first = frame(&ctx, &mut app, size, vec![]);
-    let count = visible(&first, "0/0", size).rect;
-    let eye = first
-        .iter()
-        .find(|r| {
-            r.text == crate::phosphor::glyph("eye")
-                && (r.rect.center().y - count.center().y).abs() < 4.
-        })
-        .unwrap()
-        .rect;
-    click(&ctx, &mut app, size, eye.center());
-    assert!(commands.try_iter().any(|c| matches!(
-        c,
-        ClientCommand::Party(crate::model::PartyCommand::SetInvisible(true))
-    )));
-    let pending = frame(&ctx, &mut app, size, vec![]);
-    let hidden = visible(&pending, crate::phosphor::glyph("eye-slash"), size).rect;
-    assert_eq!(hidden.center(), eye.center());
-    assert_eq!(
-        visible(&first, "0/0", size).rect,
-        visible(&pending, "0/0", size).rect
-    );
-    std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap())
-        .party
-        .invisible = true;
-    app.party_ui.observe_presence(true, false);
-    let confirmed = frame(&ctx, &mut app, size, vec![]);
-    assert_eq!(
-        visible(&confirmed, crate::phosphor::glyph("eye-slash"), size).rect,
-        hidden
-    );
-}
 
-#[test]
-fn live_network_cards_filter_offline_peers_and_keep_footer_and_card_dimensions_stable() {
-    for size in [egui::vec2(640., 480.), egui::vec2(1120., 780.)] {
-        for language in [Language::English, Language::Russian] {
-            let (mut app, _, _dir) = archived_app();
-            let ctx = egui::Context::default();
-            app.apply_language(&ctx, language);
-            let game = crate::model::NetworkGame {
-                match_id: "123456".into(),
-                hero: "npc_dota_hero_axe".into(),
-                team: "radiant".into(),
-                mode: "All Pick".into(),
-                clock: 123,
-                ..Default::default()
-            };
-            let network = &mut std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap()).party;
-            network.endpoint_id = "viewer".into();
-            for (name, online) in [("Alpha", true), ("Bravo", true), ("Invisible", false)] {
-                network.contacts.push(crate::model::PartyPeer {
-                    endpoint_id: name.into(),
-                    nickname: name.into(),
-                    online,
-                    game: Some(game.clone()),
-                    ..Default::default()
-                });
-            }
-            frame(&ctx, &mut app, size, vec![]);
-            let before = frame(&ctx, &mut app, size, vec![]);
-            let games = visible(
-                &before,
-                &format!(
-                    "{}  {}",
-                    crate::phosphor::glyph("game-controller"),
-                    language.text("Live matches")
-                ),
-                size,
-            )
-            .rect;
-            click(&ctx, &mut app, size, games.center());
-            let cards = frame(&ctx, &mut app, size, vec![]);
-            visible(&cards, "Alpha", size);
-            visible(&cards, "Bravo", size);
-            visible(
-                &cards,
-                &format!("2 {}", language.text("contacts in game")),
-                size,
-            );
-            assert!(!cards.iter().any(|l| l.text.contains("Invisible")));
-            let title = format!("{} #123456", language.text("Match"));
-            let title_rect = visible(&cards, &title, size).rect;
-            let footer_rect = visible(
-                &cards,
-                &format!(
-                    "{}  {}",
-                    crate::phosphor::glyph("users"),
-                    language.text("Contacts")
-                ),
-                size,
-            )
-            .rect;
-            let network = &mut std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap()).party;
-            network.contacts.push(crate::model::PartyPeer {
-                endpoint_id: "charlie".into(),
-                nickname: "Charlie".into(),
-                online: true,
-                game: Some(game),
-                ..Default::default()
-            });
-            let updated = frame(&ctx, &mut app, size, vec![]);
-            visible(
-                &updated,
-                &format!("3 {}", language.text("contacts in game")),
-                size,
-            );
-            assert_eq!(visible(&updated, &title, size).rect, title_rect);
-            assert_eq!(
-                visible(
-                    &updated,
-                    &format!(
-                        "{}  {}",
-                        crate::phosphor::glyph("users"),
-                        language.text("Contacts")
-                    ),
-                    size
-                )
-                .rect,
-                footer_rect
-            );
-        }
-    }
-}
 
 #[test]
 fn language_dropdown_updates_settings_archive_and_chart_without_applying_provider_draft() {
@@ -1571,8 +1276,6 @@ fn every_registered_locale_switches_at_runtime_without_saving_provider_drafts() 
             "AI coach",
             "Token limit",
             "Save",
-            "Network profile",
-            crate::phosphor::glyph("sparkle"),
             "Scale",
             "Developer mode",
             "Record matches",
@@ -1595,7 +1298,6 @@ fn settings_reflow_without_clipping_and_keep_cli_drafts_separate() {
         assert!(!page.iter().any(|l| l.text == "Save"));
         for key in [
             "AI coach",
-            "Network profile",
             "Interface",
             "Scale",
             "History limit",
@@ -1631,83 +1333,25 @@ fn settings_reflow_without_clipping_and_keep_cli_drafts_separate() {
 }
 
 #[test]
-fn friend_invite_popovers_keep_inputs_out_of_the_profile() {
-    for width in [640., 1120.] {
+fn dota_never_draws_legacy_social_ui_and_keeps_game_settings() {
+    for hosted in [false,true] {
+    for size in [egui::vec2(640.,480.), egui::vec2(720.,412.), egui::vec2(1400.,950.)] {
         let (mut app, commands, _dir) = archived_app();
         app.tab = Tab::Settings;
-        std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap())
-            .party
-            .endpoint_id = "test-endpoint".into();
         let ctx = egui::Context::default();
-        let size = egui::vec2(width, 480.);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy-embedded-process"), hosted));
         frame(&ctx, &mut app, size, vec![]);
-        let closed = frame(&ctx, &mut app, size, vec![]);
-        assert!(!closed.iter().any(|l| matches!(
-            l.text.as_str(),
-            "Invite friend" | "Add friend" | "ABCD-EFGH"
-        )));
-        let anchor = visible(&closed, crate::phosphor::glyph("user-plus"), size).rect;
-        click(&ctx, &mut app, size, anchor.center());
-        let opened = frame(&ctx, &mut app, size, vec![]);
-        visible(&opened, "Add friend", size);
-        visible(&opened, "ABCD-EFGH", size);
-        assert!(
-            opened
-                .iter()
-                .any(|l| l.text == crate::phosphor::glyph("user-plus") && l.rect == anchor)
-        );
-        assert!(
-            commands.try_recv().is_err(),
-            "Opening a popover must not publish or add friends"
-        );
+        let rendered = frame(&ctx, &mut app, size, vec![]);
+        assert!(!rendered.iter().any(|l| l.text == "Network profile"
+            || l.text == format!("{}  Contacts", crate::phosphor::glyph("users"))
+            || l.text == format!("{}  Live matches", crate::phosphor::glyph("game-controller"))));
+        assert!(rendered.iter().any(|l| l.text == "Interface"));
+        assert!(commands.try_recv().is_err(), "Rendering may not issue a social command");
+    }
     }
 }
-#[test]
-fn identity_confirmation_stays_anchored_and_does_not_apply_the_ai_draft() {
-    for width in [640., 1120.] {
-        let (mut app, commands, _directory) = archived_app();
-        app.tab = Tab::Settings;
-        app.config.model = "unsaved".into();
-        std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap())
-            .party
-            .endpoint_id = "test-endpoint".into();
-        let ctx = egui::Context::default();
-        let size = egui::vec2(width, 480.);
-        frame(&ctx, &mut app, size, vec![]);
-        let closed = frame(&ctx, &mut app, size, vec![]);
-        click(
-            &ctx,
-            &mut app,
-            size,
-            visible(&closed, crate::phosphor::glyph("sparkle"), size)
-                .rect
-                .center(),
-        );
-        let popup = frame(&ctx, &mut app, size, vec![]);
-        for label in [
-            crate::phosphor::glyph("sparkle"),
-            "Network profile",
-            &format!("{}  Apply setup", crate::phosphor::glyph("floppy-disk")),
-            "Save",
-        ] {
-            assert_eq!(
-                visible(&closed, label, size).rect,
-                visible(&popup, label, size).rect
-            );
-        }
-        visible(&popup, "Generate new ID", size);
-        click(
-            &ctx,
-            &mut app,
-            size,
-            visible(&popup, "Cancel", size).rect.center(),
-        );
-        let closed = frame(&ctx, &mut app, size, vec![]);
-        assert!(!closed.iter().any(|label| label.text == "Generate new ID"));
-        assert!(commands.try_recv().is_err());
-        assert_eq!(app.config.model, "unsaved");
-    }
-}
+
+
 
 #[test]
 fn model_check_and_selection_apply_only_on_save() {
@@ -1802,8 +1446,8 @@ fn model_check_and_selection_apply_only_on_save() {
         "Save" | "Saving…" | "Unsaved changes" | "Changes saved"
     )));
     assert_eq!(
-        visible(&acknowledged, "Network profile", size).rect,
-        visible(&edited, "Network profile", size).rect
+        visible(&acknowledged, "Interface", size).rect,
+        visible(&edited, "Interface", size).rect
     );
     worker.join().unwrap();
 }
@@ -2010,7 +1654,6 @@ fn archived_draft_tooltips_identify_contacts_and_public_heroes() {
             online: false,
             avatar_hash: None,
             game: None,
-            probe: None,
         });
         let combat = &mut snapshot.selected.as_mut().unwrap().combat;
         combat.heroes[0] = Some("axe".into());
@@ -2599,53 +2242,6 @@ fn pause_review_dismisses_for_this_pause_and_rearms_after_resume() {
     assert!(state.test_wait_for_review());
 }
 
-#[test]
-fn compact_friend_invite_is_opt_in_and_displays_only_short_code() {
-    use crate::model::PartyCommand;
-    let (mut app, commands, _dir) = archived_app();
-    let size = egui::vec2(640., 480.);
-    let ctx = egui::Context::default();
-    let full_id = iroh::SecretKey::generate().public().to_string();
-    std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap())
-        .party
-        .endpoint_id = full_id.clone();
-    frame(&ctx, &mut app, size, vec![]);
-    let page = frame(&ctx, &mut app, size, vec![]);
-    let contacts = format!("{}  Contacts", crate::phosphor::glyph("users"));
-    click(
-        &ctx,
-        &mut app,
-        size,
-        visible(&page, &contacts, size).rect.center(),
-    );
-    let popup = frame(&ctx, &mut app, size, vec![]);
-    visible(&popup, "Invite friend", size);
-    assert!(!popup.iter().any(|label| label.text == "ID"));
-    assert!(
-        !commands
-            .try_iter()
-            .any(|cmd| matches!(cmd, ClientCommand::Party(PartyCommand::PublishInviteCode)))
-    );
-    click(
-        &ctx,
-        &mut app,
-        size,
-        visible(&popup, crate::phosphor::glyph("arrow-clockwise"), size)
-            .rect
-            .center(),
-    );
-    assert!(
-        commands
-            .try_iter()
-            .any(|cmd| matches!(cmd, ClientCommand::Party(PartyCommand::PublishInviteCode)))
-    );
-    let network = &mut std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap()).party;
-    network.invite_code = Some("AB7K-2M9Q".into());
-    network.invite_expires = crate::party_transport::invites::now() + 300;
-    let popup = frame(&ctx, &mut app, size, vec![]);
-    visible(&popup, "AB7K-2M9Q", size);
-    assert!(!popup.iter().any(|label| label.text.contains(&full_id)));
-}
 
 #[test]
 fn dota_theme_keeps_hosted_navigation_and_history_search_readable() {

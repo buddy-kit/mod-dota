@@ -43,7 +43,7 @@ open shop. When that stock canvas is active, the app keeps it and creates a
 separate Compact HUD profile with flowing rows and an optional Roshan indicator.
 Selecting the original profile restores the manual positions.
 
-The menu shows the party, falling back to online contacts. RTT measures a
+The menu shows only host-authorized peers in the current match. RTT measures a
 regular peer sync, including response processing. It adds no network requests.
 The local row summarizes up to five completed results, newest at the right.
 

@@ -245,7 +245,7 @@ pub struct BuddyApp {
     snapshot: Option<std::sync::Arc<UiSnapshot>>,
     config: AiConfig,
     tab: Tab,
-    party_ui: party::PartyUi,
+    shared_export: crate::shared_match::ExportState,
     pending_language: Option<Language>,
     overlay: bool,
     game_focus: crate::game_focus::GameFocus,
@@ -452,7 +452,7 @@ impl BuddyApp {
             snapshot: None,
             config: ai.clone(),
             tab: Tab::Live,
-            party_ui: Default::default(),
+            shared_export: Default::default(),
             pending_language: None,
             overlay: (!embedded || embedded_live) && (visual_proof || prefs.enabled),
             game_focus: Default::default(),
@@ -512,13 +512,8 @@ impl BuddyApp {
         if let Some(snapshot) = batch.snapshot {
             self.report_updates(&snapshot, ctx);
             self.settings_ui.observe_save(&snapshot);
-            self.party_ui
-                .observe_presence(snapshot.party.invisible, snapshot.error.is_some());
             if snapshot.ai_settings_saved {
                 self.toasts.success("AI settings saved");
-            }
-            if self.settings_ui.name_saved(&snapshot.party.nickname) {
-                self.toasts.success("Nickname saved");
             }
             if snapshot.health.db_path.is_empty() && snapshot.error.is_some() {
                 if let Some(error) = snapshot.error {
@@ -1065,6 +1060,19 @@ impl BuddyApp {
                 .snapshot
                 .as_ref()
                 .is_some_and(|s| s.protocol_version >= crate::model::PROTOCOL_VERSION);
+        if crate::plugin::embedded(ui.ctx()) && buddy_plugin_api::share::available() {
+            let archived = self.snapshot.as_ref().is_some_and(|s| s.live_match_id != Some(detail.summary.id));
+            let db = self.prefs_path.parent().map(|p|p.join("matches.sqlite3"));
+            let ready = archived && supported && !self.shared_export.pending() && db.as_ref().is_some_and(|p|p.is_file());
+            let pending = self.shared_export.pending();
+            let label = if pending { self.shared_export.stage_label() } else {"Share"};
+            if pending { ui.add(egui::Spinner::new().size(14.)); ui.ctx().request_repaint_after(Duration::from_millis(100)); }
+            if ui.add_enabled(ready, egui::Button::new(label)).on_hover_text("Share this recorded Dota match with a Buddy friend (no AI or chat history)").on_disabled_hover_text(if pending {"Preparing the recording locally. The recipient picker opens when ready."}else{"Select a completed, loaded match."}).clicked()
+                && let Some(db) = db
+            {
+                self.shared_export.begin(ui.ctx(),db,detail.summary.id,ReviewCursor {packet_id: detail.packet_id,requested_clock: detail.requested_clock});
+            }
+        }
         self.report_button(ui, detail, supported);
         if !detail.teammates.is_empty() {
             let team = desktop::icon_action(ui, "users", l.text("Teammates"), true);
@@ -1656,18 +1664,6 @@ impl BuddyApp {
         true
     }
 
-    pub fn agents(&mut self, ctx: &egui::Context, devices: &mut dyn FnMut(&mut egui::Ui, bool)) {
-        let party = self.snapshot.as_ref().map(|s| &s.party);
-        if let Some(command) = self.party_ui.agent_bar(
-            ctx,
-            party.unwrap_or(&Default::default()),
-            &mut self.icons,
-            Some(devices),
-        ) {
-            self.send(ClientCommand::Party(command));
-        }
-    }
-
     pub fn request_dota_setup(&mut self) {
         self.send(ClientCommand::InstallGsi);
     }
@@ -1718,6 +1714,12 @@ impl BuddyApp {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
         self.receive(ctx);
+        if let Some(result) = self.shared_export.poll() {
+            match result {
+                Ok(()) => self.toasts.success("Match ready to share in Buddy"),
+                Err(e) => self.toasts.error(format!("Could not prepare match: {e}")),
+            }
+        }
         let tasks = self.prefs.layouts.ai_tasks();
         if self.last_overlay_tasks.as_ref() != Some(&tasks) {
             self.send(ClientCommand::SetOverlayTasks(tasks.clone()));
@@ -1768,13 +1770,6 @@ impl BuddyApp {
             });
         if !self.visual_proof {
             self.status_bar(ctx);
-        }
-        if !hosted
-            && !self.visual_proof
-            && let Some(snapshot) = self.snapshot.clone()
-            && let Some(command) = self.party_ui.footer(ctx, &snapshot.party, &mut self.icons)
-        {
-            self.send(ClientCommand::Party(command));
         }
         let panel = egui::CentralPanel::default();
         let panel = if hosted {

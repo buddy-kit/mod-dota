@@ -372,8 +372,7 @@ impl GeneralSettings {
     /// Load without launching a game, opening a game database, or writing to
     /// the Dota recorder's config. The first user save creates general.json.
     pub fn load(ctx: &egui::Context) -> Self {
-        let path = directories::ProjectDirs::from("io", "Buddy", "Buddy")
-            .map(|dir| dir.data_local_dir().join("general.json"));
+        let path = dk2b_report_wire::general_settings_path();
         Self::from_paths(ctx, path, legacy_path())
     }
 

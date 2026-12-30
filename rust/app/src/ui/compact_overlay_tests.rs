@@ -145,17 +145,19 @@ fn pause_grid_and_menu_switch_without_overflow_or_item_suggestions() {
             let snapshot = std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap());
             snapshot.party.endpoint_id = "local".into();
             snapshot.party.nickname = "Self".into();
-            snapshot.party.members.push(crate::model::PartyPeer {
+            snapshot.party.local_game = Some(crate::model::NetworkGame {match_id:"123456".into(),..Default::default()});
+            snapshot.party.match_members.push(crate::model::PartyPeer {
                 nickname: "Peer".into(),
                 endpoint_id: "remote".into(),
                 online: true,
+                game: Some(crate::model::NetworkGame {match_id:"123456".into(),kills:Some(1),deaths:Some(2),assists:Some(3),..Default::default()}),
                 ..Default::default()
             });
             snapshot.party.sync_ms.insert("remote".into(), 54);
             let size = egui::vec2(width + 10., 350.);
             let menu = overlay_layout(&ctx, &mut app, size, vec![]);
             assert!(menu.height < 80., "menu height {}", menu.height);
-            for name in ["Peer", "Self", "54"] {
+            for name in ["Peer", "1/2/3"] {
                 visible(&menu.labels, name, size);
             }
             app.pause_review = pause_review::PauseReview::sample();
