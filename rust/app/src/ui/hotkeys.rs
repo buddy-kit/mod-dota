@@ -177,6 +177,32 @@ fn wake(ctx: &egui::Context) {
     crate::native_overlay::root_wake::wake();
 }
 
+/// The embedded Buddy process owns a hidden global-hotkey HWND but does not
+/// run winit. Process only our thread's hotkey messages; never steal another
+/// app's input or block waiting for a message.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(super) fn pump_embedded_windows_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, WM_HOTKEY, WM_QUIT,
+    };
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // Bound a busy queue so servicing an embedded frame remains responsive.
+    for _ in 0..64 {
+        // SAFETY: MSG is valid writable memory; a null HWND limits PeekMessageW
+        // to the calling thread, where GlobalHotKeyManager created its HWND.
+        if unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) } == 0 {
+            break;
+        }
+        // WM_QUIT may be returned irrespective of the message filter.
+        if msg.message == WM_QUIT {
+            unsafe { PostQuitMessage(msg.wParam as i32) };
+            break;
+        }
+        unsafe { DispatchMessageW(&msg) };
+    }
+}
+
 impl Global {
     pub(super) fn new(ctx: &egui::Context, toasts: &mut Toasts, bindings: &Bindings) -> Self {
         Self::with_bindings(ctx, toasts, bindings.registered())
@@ -403,12 +429,12 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[allow(unsafe_code)] // Send WM_HOTKEY only to the helper window on this test's own thread.
+    #[allow(unsafe_code)] // Post WM_HOTKEY only to the helper window on this test's own thread.
     fn windows_recovers_a_conflicting_binding_and_dispatches_both_native_messages() {
         use windows_sys::Win32::{
             Foundation::{HWND, LPARAM},
             System::Threading::GetCurrentThreadId,
-            UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, SendMessageW, WM_HOTKEY},
+            UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, PostMessageW, WM_HOTKEY},
         };
         unsafe extern "system" fn find_helper(hwnd: HWND, data: LPARAM) -> i32 {
             let mut class = [0; 64];
@@ -469,13 +495,17 @@ mod tests {
         ] {
             let vk = 0x83 + i; // VK_F20, VK_F21
             unsafe {
-                SendMessageW(
+                assert_ne!(PostMessageW(
                     hwnd,
                     WM_HOTKEY,
                     bindings[i].id() as usize,
                     ((vk << 16) | 7) as LPARAM,
-                );
+                ), 0);
             }
+            // Posted messages, rather than synchronous SendMessageW, require
+            // a real pump in the headless child exactly as OS shortcuts do.
+            assert!(global.events.try_recv().is_err());
+            pump_embedded_windows_messages();
             global.dispatch(&mut overlay, &mut mouse);
             assert_eq!((overlay, mouse), state);
         }
@@ -490,9 +520,10 @@ mod tests {
         unsafe {
             EnumThreadWindows(GetCurrentThreadId(), Some(find_helper), (&mut hwnd as *mut HWND) as LPARAM);
             assert!(!hwnd.is_null());
-            SendMessageW(hwnd, WM_HOTKEY, remap[1].id() as usize, (0x86 << 16) | 7);
+            assert_ne!(PostMessageW(hwnd, WM_HOTKEY, remap[1].id() as usize, (0x86 << 16) | 7), 0);
         }
         let (mut overlay, mut mouse) = (false, false);
+        pump_embedded_windows_messages();
         replacement.dispatch(&mut overlay, &mut mouse);
         assert_eq!((overlay, mouse), (true, true));
     }

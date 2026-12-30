@@ -258,11 +258,20 @@ impl BuddyApp {
                         ui.label(l.text(draft.label()));
                     }
                 } else {
-                    draft.picker(ui, ui.available_width());
+                    let embedded_windows = cfg!(windows) && crate::plugin::embedded(ui.ctx());
+                    draft.picker(ui, ui.available_width(), !embedded_windows);
                 }
             });
+            let embedded_windows = cfg!(windows) && crate::plugin::embedded(ui.ctx());
+            if embedded_windows && !self.embedded_live {
+                ui.small(l.text("Live overlay requires a compatible Buddy host."));
+            } else if embedded_windows && draft == crate::vulkan_overlay::Mode::Window {
+                ui.small(l.text("Select Vulkan integration for the embedded overlay, then apply setup."));
+            }
             ui.horizontal_wrapped(|ui| {
-                if desktop::text_action(ui, "floppy-disk", l.text("Apply setup"), self.vulkan.setup.is_none())
+                let can_apply = self.vulkan.setup.is_none()
+                    && (!embedded_windows || draft == crate::vulkan_overlay::Mode::Vulkan);
+                if desktop::text_action(ui, "floppy-disk", l.text("Apply setup"), can_apply)
                     .on_hover_text(l.text("Save installs GSI and updates Steam launch options. Close Steam first if options need changing.")).clicked() {
                     self.save_dota_setup(draft);
                 }

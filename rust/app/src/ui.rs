@@ -351,7 +351,7 @@ impl BuddyApp {
         let mut toasts = toasts::Toasts::default();
         let embedded = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-process"))).unwrap_or(false);
         let preview = std::env::var("DOKA_UI_PREVIEW").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
-        let embedded_live = embedded && !offline && !preview && cfg!(target_os = "linux")
+        let embedded_live = embedded && !offline && !preview && cfg!(any(windows, target_os = "linux"))
             && ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-live"))).unwrap_or(false);
         let test_preview = offline || preview || (embedded && !embedded_live);
         let language = settings::general::hosted_language(ctx).unwrap_or(config.language);
@@ -382,7 +382,7 @@ impl BuddyApp {
                 toasts.warning(format!("Invalid saved overlay shortcuts; defaults restored: {error}"));
             }
         }
-        // Embedded Linux registers global shortcuts only when Dota is focused.
+        // Embedded Windows/Linux register global shortcuts only when Dota is focused.
         let hotkeys = (!test_preview && !embedded && crate::plugin::controls(ctx).is_none())
             .then(|| hotkeys::Global::new(ctx, &mut toasts, &prefs.hotkeys));
         prefs.layouts.upgrade_legacy();
@@ -657,6 +657,12 @@ impl BuddyApp {
             }
         }
         if !hosted {
+            // Unlike eframe, a process-isolated UI has no Win32 event loop.
+            // Drain the hotkey helper window on its owning thread even with no host frames.
+            #[cfg(windows)]
+            if self.embedded_live {
+                hotkeys::pump_embedded_windows_messages();
+            }
             let before_shortcut = (self.overlay, self.interactive);
             if let Some(global) = &mut self.hotkeys {
                 global.dispatch(&mut self.overlay, &mut self.interactive);
@@ -2204,4 +2210,32 @@ mod layout_tests {
             });
         });
     }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn embedded_hotkeys_persist_while_dota_is_not_focused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("buddy-embedded-process"), true);
+        d.insert_temp(egui::Id::new("buddy-embedded-live"), true);
+    });
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = BuddyApp::new(
+        Default::default(), tx, Default::default(), dir.path().to_path_buf(), &ctx, false,
+    );
+    assert!(app.embedded_live);
+    assert!(app.hotkeys.is_none(), "must not reserve game keys while settings are focused");
+    let bindings = hotkeys::Bindings {
+        overlay: "Ctrl+Shift+D".into(),
+        mouse: "Ctrl+Shift+I".into(),
+    }.normalized().unwrap();
+    app.update_hotkeys(&ctx, bindings.clone());
+    app.persist_prefs(true);
+    let persisted: OverlayPrefs =
+        serde_json::from_slice(&std::fs::read(dir.path().join("ui.json")).unwrap()).unwrap();
+    assert_eq!(persisted.hotkeys, bindings);
+    assert_eq!(persisted.hotkeys.shortcut(egui::Key::I, egui::Modifiers::CTRL | egui::Modifiers::SHIFT),
+               Some(hotkeys::Shortcut::Mouse));
 }
