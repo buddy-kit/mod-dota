@@ -2849,12 +2849,12 @@ fn show_chat_body(
     section(ui, "Chat", "Player messages recorded in the replay.");
     let filter_id = ui.id().with("game-chat-filter");
     let mut filter = ui.data(|d| d.get_temp::<usize>(filter_id)).unwrap_or(0);
-    ui.horizontal_wrapped(|ui| {
+    crate::review_tabs::row(ui, crate::review_tabs::Level::Filter, |ui| {
         for (i, label) in ["All messages", "All chat", "Team chat", "Chat Wheel"]
             .into_iter()
             .enumerate()
         {
-            let response = ui.selectable_value(&mut filter, i, tr(ui, label));
+            let response = crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut filter, i, tr(ui, label));
             #[cfg(test)]
             ui.ctx().data_mut(|d| {
                 d.insert_temp(egui::Id::new(("game-chat-filter-test", i)), response.rect)

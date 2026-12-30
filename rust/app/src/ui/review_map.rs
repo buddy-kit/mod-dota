@@ -89,7 +89,7 @@ enum Cached {
 
 /// Loads/decompresses the map off the UI thread; holds a single uploaded
 /// texture in the egui context. A missing/failed/unknown patch falls back.
-pub(super) fn background(
+pub(crate) fn background(
     ui: &egui::Ui,
     raw: &Value,
     _match_start_ms: Option<i64>,

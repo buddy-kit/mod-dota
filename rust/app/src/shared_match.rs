@@ -793,17 +793,17 @@ impl Viewer {
                     if let Some(stats) = &self.offline {
                         let tab =
                             dota_review::offline_stats::tabs_with_chat(ui, &self.report.id, false);
-                        if tab == dota_review::offline_stats::Tab::Movement {
-                            let clock = self.cursor.requested_clock.or_else(|| self.report.packet(self.cursor.packet_id).and_then(|p| p.clock));
-                            return dota_review::offline_stats::show_movement_with_map(ui, stats, &mut self.icons, None, clock);
-                        }
                         if tab != dota_review::offline_stats::Tab::Overview {
-                            return dota_review::offline_stats::show(
-                                ui,
-                                tab,
-                                stats,
-                                &mut self.icons,
-                            );
+                            let clock = self.cursor.requested_clock.or_else(|| self.report.packet(self.cursor.packet_id).and_then(|p| p.clock));
+                            let background = if matches!(tab, dota_review::offline_stats::Tab::Vision | dota_review::offline_stats::Tab::Movement | dota_review::offline_stats::Tab::Teamfights) {
+                                crate::ui::review_map::background(ui, &self.raw, Some(self.report.summary.first_seen))
+                            } else { None };
+                            return ui.push_id(("shared-match-analysis", &self.report.id), |ui| match tab {
+                                dota_review::offline_stats::Tab::Movement => dota_review::offline_stats::show_movement_with_map(ui, stats, &mut self.icons, background.as_ref(), clock),
+                                dota_review::offline_stats::Tab::Vision => dota_review::vision_actions::show_at_clock(ui, &stats.vision_actions, &mut self.icons, background.as_ref(), clock),
+                                dota_review::offline_stats::Tab::Teamfights => dota_review::offline_stats::show_teamfights_with_map(ui, stats, &mut self.icons, background.as_ref()),
+                                _ => dota_review::offline_stats::show(ui, tab, stats, &mut self.icons),
+                            }).inner;
                         }
                     }
                     let clock = self.cursor.requested_clock.or_else(|| {

@@ -7,7 +7,7 @@ mod recommendation_log;
 mod review_activity;
 mod review_draft;
 mod review_graphs;
-mod review_map;
+pub(crate) mod review_map;
 mod review_scoreboard;
 pub(crate) mod settings;
 mod timeline;
