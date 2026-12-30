@@ -61,7 +61,7 @@ pub fn show_with_map(
     icons: &mut dyn Icons,
     background: Option<&crate::review_map::MapBackground>,
 ) -> Option<f64> {
-    show_at_clock(ui, data, icons, background, None)
+    show_impl(ui, data, icons, background, None, false)
 }
 
 /// With a review cursor, the map follows the selected snapshot. Older callers
@@ -73,6 +73,17 @@ pub fn show_at_clock(
     background: Option<&crate::review_map::MapBackground>,
     clock: Option<f64>,
 ) -> Option<f64> {
+    show_impl(ui, data, icons, background, clock, true)
+}
+
+fn show_impl(
+    ui: &mut Ui,
+    data: &VisionActions,
+    icons: &mut dyn Icons,
+    background: Option<&crate::review_map::MapBackground>,
+    clock: Option<f64>,
+    global_timeline: bool,
+) -> Option<f64> {
     crate::offline_stats::bounded_page(ui, "vision-actions-page", |ui| {
         let mode_id = ui.id().with("vision-actions-mode");
         let filter_id = ui.id().with("ward-filter");
@@ -80,7 +91,13 @@ pub fn show_at_clock(
         let mut filter = ui.data(|d| d.get_temp::<u8>(filter_id)).unwrap_or(0);
         crate::review_tabs::row(ui, crate::review_tabs::Level::View, |ui| {
             for (value, label) in [(0, "Ward log"), (1, "Actions")] {
-                let response = crate::review_tabs::select(ui, crate::review_tabs::Level::View, &mut mode, value, label);
+                let response = crate::review_tabs::select(
+                    ui,
+                    crate::review_tabs::Level::View,
+                    &mut mode,
+                    value,
+                    label,
+                );
                 #[cfg(test)]
                 ui.data_mut(|d| {
                     d.insert_temp(egui::Id::new(("vision-mode", value)), response.rect)
@@ -91,7 +108,13 @@ pub fn show_at_clock(
         });
         crate::review_tabs::row(ui, crate::review_tabs::Level::Filter, |ui| {
             for (v, label) in [(0, "Both teams"), (2, "Radiant"), (3, "Dire")] {
-                let response = crate::review_tabs::select(ui, crate::review_tabs::Level::Filter, &mut filter, v, label);
+                let response = crate::review_tabs::select(
+                    ui,
+                    crate::review_tabs::Level::Filter,
+                    &mut filter,
+                    v,
+                    label,
+                );
                 #[cfg(test)]
                 ui.data_mut(|d| d.insert_temp(egui::Id::new(("vision-team", v)), response.rect));
                 #[cfg(not(test))]
@@ -115,10 +138,12 @@ pub fn show_at_clock(
         if let Some(map_seek) = draw_map(
             &mut map_ui,
             data,
+            icons,
             background,
             filter,
-            seek.or(clock),
-            seek.is_some(),
+            clock,
+            global_timeline,
+            seek,
         ) {
             seek = Some(map_seek);
         }
@@ -626,7 +651,7 @@ mod tests {
             }
             render(125., vec![]);
             let (_, team, time, count) = probe();
-            assert_eq!((team, time, count), (0, Some(125.), 1));
+            assert_eq!((team, time, count), (0, Some(125.), 3));
             let pos = ctx
                 .data(|d| d.get_temp::<Rect>(Id::new(("vision-map-time-mode", false))))
                 .unwrap()
