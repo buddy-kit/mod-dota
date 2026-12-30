@@ -1978,15 +1978,25 @@ fn timeline(
             let title = ui.strong(localized_format!(ui, "Match #{0}", detail.summary.id));
             let title_id = title.id;
             let count = detail.summary.packets;
-            let badge = match detail.snapshot_bytes {
-                Some(bytes) => localized_format!(
-                    ui,
-                    "{0} · {1} MB",
-                    count,
-                    format!("{:.1}", bytes as f64 / 1_000_000.)
-                ),
-                None => count.to_string(),
-            };
+            let mb = |bytes: u64| format!("{:.1} MiB", bytes as f64 / 1048576.);
+            let badge = if let Some(bytes) = detail.last_transfer_bytes {
+                format!("{count} · {} {}", tr(ui, "Last export"), mb(bytes))
+            } else if let Some(bytes) = detail.transfer_bytes_estimate {
+                format!("{count} · ~{}", mb(bytes))
+            } else if let Some(bytes) = detail.snapshot_bytes {
+                format!("{count} · {} {}", tr(ui, "Stored"), mb(bytes))
+            } else { count.to_string() };
+            let mut size_hint=String::new();
+            if let Some(bytes)=detail.transfer_bytes_estimate {
+                size_hint.push_str(&format!("{}: ~{}\n",tr(ui,"Estimated current full replay transfer"),mb(bytes)));
+            }
+            if let Some(bytes)=detail.last_transfer_bytes {
+                size_hint.push_str(&format!("{}: {}\n",tr(ui,"Last prepared full archive (measured)"),mb(bytes)));
+            }
+            if let Some(bytes)=detail.snapshot_bytes {
+                size_hint.push_str(&format!("{}: {}\n",tr(ui,"Stored recording including replay enrichment"),mb(bytes)));
+            }
+            size_hint.push_str(tr(ui,"Chat preview is separate; full archive size may vary with replay enrichment and report options."));
             egui::Frame::new()
                 .fill(ui.visuals().faint_bg_color)
                 .corner_radius(3)
@@ -1995,7 +2005,7 @@ fn timeline(
                     ui.label(egui::RichText::new(badge).small().monospace().color(MUTED))
                 })
                 .response
-                .on_hover_text(tr(ui, "Stored recording including replay enrichment (not download size)"));
+                .on_hover_text(size_hint);
             if !detail.summary.dota_match_id.starts_with("local:") {
                 title.on_hover_text(localized_format!(
                     ui,

@@ -176,6 +176,7 @@ impl Reports {
         })
         .await??;
         let Some(bytes) = bytes else { return Ok(()) };
+        let _ = crate::store::report_size::record(&app.dir.join("matches.sqlite3"),delivery.draft.match_id,bytes.len());
         check_cancel(cancel)?;
         self.view.send_modify(|view| {
             if let Some(record) = view {

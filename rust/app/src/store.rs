@@ -9,6 +9,7 @@ pub(crate) mod blocks;
 pub(crate) mod death_analytics;
 mod graphs;
 pub(crate) mod offline_replay;
+pub(crate) mod report_size;
 pub use activity_analytics::ActivityAnalytics;
 pub use death_analytics::DeathAnalytics;
 #[path = "local_resume.rs"]
@@ -26,6 +27,7 @@ pub struct Store {
     activity_cache: std::cell::RefCell<activity_analytics::ActivityCache>,
     death_cache: std::cell::RefCell<death_analytics::DeathCache>,
     graph_cache: std::cell::RefCell<Option<(i64, i64, f64, Vec<crate::model::GraphSample>)>>,
+    transfer_size_cache: std::cell::RefCell<report_size::Cache>,
 }
 
 fn positive_match_id(packet: &Value) -> Option<String> {
@@ -202,6 +204,7 @@ impl Store {
             offline_replay_cache: Default::default(),
             recommendation_cache: Default::default(),
             graph_cache: Default::default(),
+            transfer_size_cache: Default::default(),
             activity_cache: Default::default(),
             death_cache: Default::default(),
         })
@@ -258,6 +261,7 @@ impl Store {
             offline_replay_cache: Default::default(),
             recommendation_cache: Default::default(),
             graph_cache: Default::default(),
+            transfer_size_cache: Default::default(),
             activity_cache: Default::default(),
             death_cache: Default::default(),
         })
@@ -514,6 +518,7 @@ impl Store {
         // Seeking does not change the size of a recording. SQLite's octet_length
         // reads the stored byte length without loading each JSON payload.
         let bytes = blocks::recording_bytes(&self.db, id)?;
+        let (transfer_bytes_estimate,last_transfer_bytes)=self.transfer_size_cache.borrow_mut().get(&self.db,&row,bytes);
         let cached = self.materialized_review_cache.borrow_mut().get(&self.db,id)?;
         let pending = progressive && cached.is_none() && blocks::closed(&self.db, id)?;
         let index = match cached {
@@ -531,6 +536,8 @@ impl Store {
             graphs: index.graphs,
             combat: crate::kill_events::history(&self.db, id)?,
             snapshot_bytes: Some(bytes),
+            transfer_bytes_estimate,
+            last_transfer_bytes,
             replay: self.review_cache.borrow_mut().review(
                 &self.db,
                 id,

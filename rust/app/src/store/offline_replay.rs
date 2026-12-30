@@ -1063,6 +1063,53 @@ impl SeekCache {
     }
 }
 
+/// Bounded enrichment for the transfer-size sampler. Load only replay
+/// blocks covering the sampled contiguous GSI window, not the whole replay.
+pub(crate) fn enrich_size_sample(
+    db: &Connection, id: i64, hero: &str, samples: &mut [(Option<f64>, Value)],
+) -> Result<()> {
+    if status(db,id)? != OfflineReplayStatus::Ready { return Ok(()) }
+    let mut cached:Option<(i64,i64,Vec<Frame>)>=None;
+    let mut blocks_loaded=0;
+    for (clock,raw) in samples {
+        let Some(t)=clock.filter(|t|t.is_finite()) else { continue };
+        let tick=t.floor() as i64;
+        if cached.as_ref().is_none_or(|(first,last,_)|tick<*first || tick>*last) {
+            let block:Option<(i64,i64,Vec<u8>)>=db.query_row(
+                "SELECT first_clock,last_clock,body FROM match_offline_replay_blocks
+                 WHERE match_id=?1 AND first_clock<=?2 ORDER BY first_clock DESC LIMIT 1",
+                params![id,tick],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).optional()?;
+            if let Some((first,last,_))=&block {
+                if tick>*last+3 { continue; }
+                if cached.as_ref().is_some_and(|(old,_,_)|old==first) {
+                    // Reuse the cached final frame for the allowed short gap.
+                } else {
+                    blocks_loaded+=1;
+                    ensure!(blocks_loaded<=3,"Size sample crosses too many replay blocks");
+                    cached=block.map(|(first,last,body)|{
+                let frames=buddy_report_blocks::decode(&body)?.into_iter()
+                    .map(|row|{
+                        ensure!(row.len()<=512*1024,"Replay sample frame too large");
+                        serde_json::from_str::<Frame>(&row).map_err(anyhow::Error::from)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok::<_,anyhow::Error>((first,last,frames))
+                    }).transpose()?;
+                }
+            } else { cached=None; }
+        }
+        if let Some((_,_,frames))=&cached {
+            let idx=frames.partition_point(|f|f.clock as f64<=t);
+            if let Some(frame)=idx.checked_sub(1).and_then(|i|frames.get(i)).filter(|f|t-f.clock as f64<=3.) {
+                let team=raw["player"]["team_name"].as_str();
+                if let Some(patch)=focus(frame.raw.clone(),hero,team) { enrich(raw,patch); }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct ExportReplay {
     frames: Vec<Frame>,
     index: Index,
@@ -1431,6 +1478,75 @@ mod tests {
         assert!(index.tracks.iter().all(|track| !track.is_empty()));
         Ok(())
     }
+    #[test]
+    fn enriched_transfer_estimate_tracks_actual_archive_and_keeps_measured_size() -> Result<()> {
+        use crate::model::{MatchSummary,ReviewCursor};
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("matches.sqlite3");
+        let mut store=crate::store::Store::open(&path)?;
+        let seconds=128i64;
+        let mut id=0;
+        for i in 0..seconds*4 {
+            id=store.append(&json!({
+                "map":{"matchid":"424242","clock_time":i as f64/4.,"name":"start","game_state":"DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"},
+                "hero":{"name":"sniper","alive":true},
+                "player":{"steamid":"100","team_name":"radiant","gold":100+i}
+            }),1000+i*250)?;
+        }
+        store.close_sessions("fixture completed")?;
+        let mut rng=0x659f3a7b2214c53du64;
+        let alphabet=b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut frames=Vec::new();
+        // 1Hz ten-player replay data with large per-player changing telemetry,
+        // as opposed to 4Hz GSI snapshots. Deliberately synthetic only.
+        for clock in 0..seconds {
+            let mut raw=json!({"map":{"clock_time":clock},"hero":{"team2":{},"team3":{}},"player":{"team2":{},"team3":{}}});
+            for i in 0..10 {
+                let team=format!("team{}",2+i/5);
+                let slot=format!("player{}",i%5);
+                let name=if i==0 {"sniper".to_owned()} else {format!("hero_{i}")};
+                let mut telemetry=String::with_capacity(5000);
+                for _ in 0..5000 {rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;telemetry.push(alphabet[((rng>>32)%62) as usize] as char);}
+                raw["hero"][&team][&slot]=json!({"name":name,"xpos":(clock*19+i*11)%2000,"ypos":clock*7,"health":1500-clock%20,"synthetic_telemetry":telemetry});
+                raw["player"][&team][&slot]=json!({"gpm":400+clock,"xpm":500+clock,"gold":1000+clock});
+            }
+            frames.push(Frame{clock,raw});
+        }
+        let index=Index{first:0,last:seconds-1,..Default::default()};
+        store.connection().execute("INSERT INTO match_offline_replay(match_id,version,file_size,modified_ms,status,body) VALUES(?1,?2,1,0,'ready',?3)",params![id,VERSION,serde_json::to_string(&index)?])?;
+        for chunk in frames.chunks(buddy_report_blocks::MAX_PACKETS) {
+            let rows=chunk.iter().map(serde_json::to_string).collect::<serde_json::Result<Vec<_>>>()?;
+            let body=buddy_report_blocks::encode(rows.iter().map(String::as_str))?;
+            store.connection().execute("INSERT INTO match_offline_replay_blocks VALUES(?1,?2,?3,?4)",params![id,chunk.first().unwrap().clock,chunk.last().unwrap().clock,body])?;
+        }
+        let bytes=crate::store::blocks::recording_bytes(store.connection(),id)?;
+        let row=MatchSummary{id,dota_match_id:"424242".into(),hero:"sniper".into(),mode:String::new(),result:"Win".into(),first_seen:1000,last_seen:1000+(seconds*4-1)*250,packets:seconds*4,last_game_clock:Some(seconds as f64),offline_replay:OfflineReplayStatus::Ready,offline_replay_progress:None};
+        let mut cache=crate::store::report_size::Cache::default();
+        let (_,measured)=cache.get(store.connection(),&row,bytes);
+        let start=std::time::Instant::now();
+        let approx=loop {
+            let value=cache.get(store.connection(),&row,bytes).0;
+            if !cache.pending() {break value.expect("estimate for enriched fixture");}
+            ensure!(start.elapsed()<std::time::Duration::from_secs(15),"size sample timed out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(measured,None);
+        let packet_id:i64=store.connection().query_row("SELECT MAX(id) FROM gsi_packets WHERE match_id=?1",[id],|r|r.get(0))?;
+        let report=crate::report_export::export(&path,id,ReviewCursor{packet_id,requested_clock:None},&uuid::Uuid::new_v4().to_string(),"",false)?;
+        let actual=dk2b_report_wire::encode(&report)?.len() as u64;
+        eprintln!("Enriched fixture stored={bytes}; estimated={approx}; actual={actual}");
+        assert!(actual>bytes*2,"fixture must materially expand on transfer");
+        assert!((0.70..=1.30).contains(&(approx as f64/actual as f64)),"estimate outside expected approximate range");
+        crate::store::report_size::record(&path,id,actual as usize)?;
+        let (again,last)=cache.get(store.connection(),&row,bytes);
+        assert_eq!(again,Some(approx));
+        assert_eq!(last,Some(actual));
+        // A new process reads the measured size without re-encoding an archive.
+        let mut reopened=crate::store::report_size::Cache::default();
+        assert_eq!(reopened.get(store.connection(),&row,bytes).1,Some(actual));
+        Ok(())
+    }
+
     #[test]
     fn replay_chat_report_export_respects_existing_privacy_switch() -> Result<()> {
         use dk2b_report_types::{ReplayChat, ReplayChatChannel, ReplayChatMessage};
