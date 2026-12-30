@@ -1334,30 +1334,17 @@ impl BuddyApp {
         ui.spacing_mut().item_spacing.y = 4.0;
         let id = detail.summary.id;
         self.review_timeline(ui, detail, show_back);
+        let analysis_clock = self.review_target.filter(|t|t.id==id).map_or(detail.requested_clock.or(detail.clock),|t|t.clock.or_else(||detail.clock_bounds.map(|b|b[1])).or(detail.clock));
         let offline = detail.offline_stats.as_ref().filter(|s| s.has_data());
         let game_chat = detail.offline_chat.as_ref();
         let analysis = if offline.is_some() || game_chat.is_some() {
             dota_review::offline_stats::tabs_with_chat(ui, id, game_chat.is_some())
         } else { dota_review::offline_stats::Tab::Overview };
         self.overview_pane(ui, id, Some(detail), analysis == dota_review::offline_stats::Tab::Overview, |app, ui| {
-            if analysis == dota_review::offline_stats::Tab::Chat {
-                if let Some(chat) = game_chat {
-                    if let Some(clock) = dota_review::offline_stats::show_chat(ui, chat, &mut app.icons) {
-                        let target = MatchSelection { id, clock: Some(clock) };
-                        app.review_target = Some(target);
-                        app.seek_pending = false;
-                        app.send(target.command());
-                    }
-                }
-                return;
-            }
-            if let Some(stats) = offline.filter(|_|analysis != dota_review::offline_stats::Tab::Overview) {
-                let seek = if analysis == dota_review::offline_stats::Tab::Vision { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::vision_actions::show_at_clock(ui, &stats.vision_actions, &mut app.icons, bg.as_ref(), detail.requested_clock.or(detail.clock)) } else if analysis == dota_review::offline_stats::Tab::Movement { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::offline_stats::show_movement_with_map(ui, stats, &mut app.icons, bg.as_ref(), detail.requested_clock.or(detail.clock)) } else if analysis == dota_review::offline_stats::Tab::Teamfights { let bg = review_map::background(ui, &detail.latest, Some(detail.summary.first_seen)); dota_review::offline_stats::show_teamfights_with_map(ui,stats,&mut app.icons,bg.as_ref()) } else { dota_review::offline_stats::show(ui, analysis, stats, &mut app.icons) }; if let Some(clock) = seek {
-                    let target = MatchSelection { id, clock: Some(clock) };
-                    app.review_target = Some(target);
-                    app.seek_pending = false;
-                    app.send(target.command());
-                }
+            if analysis != dota_review::offline_stats::Tab::Overview {
+                let bg=matches!(analysis,dota_review::offline_stats::Tab::Vision|dota_review::offline_stats::Tab::Movement|dota_review::offline_stats::Tab::Teamfights).then(||review_map::background(ui,&detail.latest,Some(detail.summary.first_seen))).flatten();
+                let seek=ui.push_id(("match-analysis",id),|ui|dota_review::dashboard::analysis(ui,analysis,offline,game_chat,bg.as_ref(),analysis_clock,&mut app.icons)).inner;
+                if let Some(clock)=seek {let target=MatchSelection{id,clock:Some(clock)};app.review_target=Some(target);app.seek_pending=false;app.send(target.command());}
                 return;
             }
             let peers: Vec<_> = detail.teammates.iter().map(|m| dota_review::scoreboard::Peer {
