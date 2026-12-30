@@ -1,6 +1,9 @@
 use super::{clock_label, review_map::MapBackground};
 use crate::activity::ActivityAnalytics;
 use crate::i18n::tr;
+use crate::offline_stats::advanced_ui::{
+    BarColumns, CategoryFilter, bar_label, bar_value_width, category_badges,
+};
 use egui::{self, Color32, Pos2, Sense, Stroke, Ui, pos2, vec2};
 
 fn zone_label(zone: &str) -> &'static str {
@@ -203,7 +206,16 @@ pub fn show(
     if background.is_some_and(|b| b.approximate) && !data.route.is_empty() {
         ui.small(tr(ui, "Approximate map (7.42 reference)"));
     }
-    summaries(ui, data, cursor, seek, icons, catalog).or(seek_to)
+    let match_id = players.raw["map"]["matchid"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            players.raw["map"]["matchid"]
+                .as_u64()
+                .map(|id| id.to_string())
+        })
+        .filter(|id| !id.is_empty() && id != "0");
+    summaries(ui, data, cursor, seek, icons, catalog, match_id.as_deref()).or(seek_to)
 }
 
 fn map(
@@ -1048,14 +1060,14 @@ fn vignette(painter: &egui::Painter, rect: egui::Rect) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+const LOCATION_COLORS: [(&str, Color32); 4] = [
+    ("top", Color32::from_rgb(112, 196, 252)),
+    ("mid", Color32::from_rgb(188, 153, 255)),
+    ("bot", Color32::from_rgb(103, 218, 161)),
+    ("unclassified", Color32::from_rgb(223, 179, 99)),
+];
 fn known_zones(data: &ActivityAnalytics, cursor: Option<f64>) -> Vec<(&'static str, Color32, f64)> {
-    let palette = [
-        ("top", Color32::from_rgb(112, 196, 252)),
-        ("mid", Color32::from_rgb(188, 153, 255)),
-        ("bot", Color32::from_rgb(103, 218, 161)),
-        ("unclassified", Color32::from_rgb(223, 179, 99)),
-    ];
-    let mut ranked = palette
+    let mut ranked = LOCATION_COLORS
         .into_iter()
         .filter_map(|(key, color)| {
             let seconds = if let Some(at) = cursor.filter(|_| !data.zone_history.is_empty())
@@ -1081,31 +1093,121 @@ fn known_zones(data: &ActivityAnalytics, cursor: Option<f64>) -> Vec<(&'static s
     ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
     ranked
 }
-fn lane_icon(p: &egui::Painter, r: egui::Rect, key: &str, color: Color32) {
-    p.rect_stroke(
-        r,
-        2.,
-        Stroke::new(0.7_f32, Color32::from_gray(110)),
-        egui::StrokeKind::Inside,
+/// Known alive time only; filtering is visual and never alters location history,
+/// maps, or recorded seconds. Fixed lane colors/order do not jump on seeks.
+fn location_chart(
+    ui: &mut Ui,
+    data: &ActivityAnalytics,
+    cursor: Option<f64>,
+    match_id: Option<&str>,
+) {
+    let zones = known_zones(data, cursor);
+    let known: f64 = zones.iter().map(|(_, _, seconds)| seconds).sum();
+    if known <= 0. {
+        ui.weak(tr(ui, "Insufficient continuous observations"));
+        return;
+    }
+    let fallback = data
+        .route
+        .first()
+        .map(|p| (p.clock.to_bits(), p.x.to_bits(), p.y.to_bits()));
+    let first_zone = data
+        .zone_history
+        .first()
+        .map(|p| (p.until.to_bits(), p.zone.as_str()));
+    let identity = match_id
+        .map(|id| (Some(id), None, None))
+        .unwrap_or((None, fallback, first_zone));
+    let mut filter = CategoryFilter::new_scoped(ui, "alive-location-mix", identity);
+    let sample = (
+        cursor.map(f64::to_bits),
+        zones
+            .iter()
+            .map(|(k, _, v)| (*k, v.to_bits()))
+            .collect::<Vec<_>>(),
     );
-    let r = r.shrink(2.5);
-    let stroke = Stroke::new(1.7_f32, color);
-    match key {
-        "top" => {
-            p.line_segment([r.left_bottom(), r.left_top()], stroke);
-            p.line_segment([r.left_top(), r.right_top()], stroke);
+    let animate = filter.same_sample(ui, sample);
+    let labels: Vec<_> = LOCATION_COLORS
+        .iter()
+        .map(|(k, c)| (*k, tr(ui, zone_label(k)).to_owned(), *c))
+        .collect();
+    let badges: Vec<_> = labels
+        .iter()
+        .map(|(k, n, c)| (*k, n.as_str(), *c))
+        .collect();
+    let width = ui.available_width().max(1.);
+    let columns = BarColumns::new(
+        width,
+        bar_value_width(ui, std::iter::once(clock_label(known))),
+        0.,
+        0.,
+    );
+    category_badges(ui, columns, &badges, &mut filter);
+    let visible: f64 = zones
+        .iter()
+        .filter(|(k, _, _)| filter.visible(k))
+        .map(|(_, _, v)| v)
+        .sum();
+    let (row, response) = ui.allocate_exact_size(vec2(width, 19.), Sense::hover());
+    let painter = ui.painter_at(row);
+    let bar = columns.plot(row, 12.);
+    painter.rect_filled(bar, 2., crate::theme::INK);
+    let mut left = bar.left();
+    let mut tooltip = format!(
+        "{}: {}",
+        tr(ui, "Known locations only"),
+        clock_label(visible)
+    );
+    for (key, color) in LOCATION_COLORS {
+        let seconds = zones
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map_or(0., |(_, _, n)| *n);
+        let ratio = if visible > 0. { seconds / visible } else { 0. };
+        let right = (left + bar.width() * filter.animated_ratio(ui, 0, key, ratio, animate))
+            .min(bar.right());
+        if right > left {
+            painter.rect_filled(
+                egui::Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom())),
+                1.,
+                color,
+            );
+            if right - left > 38. && filter.visible(key) {
+                painter.text(
+                    pos2((left + right) / 2., bar.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}%", 100. * ratio),
+                    egui::FontId::monospace(10.),
+                    crate::theme::CANVAS,
+                );
+            }
         }
-        "mid" => {
-            p.line_segment([r.left_bottom(), r.right_top()], stroke);
-        }
-        "bot" => {
-            p.line_segment([r.left_bottom(), r.right_bottom()], stroke);
-            p.line_segment([r.right_bottom(), r.right_top()], stroke);
-        }
-        _ => {
-            p.circle_filled(r.center(), 2.3, color);
+        left = right;
+        if filter.visible(key) && seconds > 0. {
+            tooltip.push_str(&format!(
+                "\n{}: {} ({:.1}%)",
+                tr(ui, zone_label(key)),
+                clock_label(seconds),
+                100. * ratio
+            ));
         }
     }
+    bar_label(
+        &painter,
+        columns.value(row),
+        &clock_label(visible),
+        egui::FontId::monospace(11.),
+        crate::theme::PAPER,
+        true,
+    );
+    response.on_hover_text(tooltip);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("location-chart-visible"),
+            (visible, known, left - bar.left(), bar.width()),
+        )
+    });
 }
 
 fn summaries(
@@ -1115,6 +1217,7 @@ fn summaries(
     seek: bool,
     icons: &mut dyn crate::icons::Icons,
     catalog: &dyn crate::icons::Catalog,
+    match_id: Option<&str>,
 ) -> Option<f64> {
     let mut requested = None;
     ui.label(egui::RichText::new(tr(ui, "Alive time by location")).strong())
@@ -1126,47 +1229,7 @@ fn summaries(
                 "Totals across recorded match"
             },
         ));
-    let zones = known_zones(data, cursor);
-    let total: f64 = zones.iter().map(|(_, _, seconds)| seconds).sum();
-    if total <= 0. {
-        ui.weak(tr(ui, "Insufficient continuous observations"));
-    } else {
-        let (bar, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 8.), Sense::hover());
-        response.on_hover_text(tr(ui, "Known locations only"));
-        let mut left = bar.left();
-        for (_, color, seconds) in &zones {
-            let right = left + bar.width() * (seconds / total) as f32;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom())),
-                1.,
-                *color,
-            );
-            left = right;
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (key, color, seconds) in zones {
-                let fraction = 100. * seconds / total;
-                let (r, response) = ui.allocate_exact_size(vec2(49., 17.), Sense::hover());
-                let icon = egui::Rect::from_min_size(r.min + vec2(1., 2.), vec2(13., 13.));
-                lane_icon(ui.painter(), icon, key, color);
-                ui.painter().text(
-                    r.left_center() + vec2(17., 0.),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{fraction:.0}%"),
-                    egui::FontId::proportional(11.),
-                    color,
-                );
-                response.on_hover_text(format!(
-                    "{}  {}  ({fraction:.1}%)
-{}",
-                    tr(ui, zone_label(key)),
-                    clock_label(seconds),
-                    tr(ui, "Known locations only")
-                ));
-            }
-        });
-    }
+    location_chart(ui, data, cursor, match_id);
     ui.add_space(4.);
     ui.label(egui::RichText::new(tr(ui, "Item appearance")).strong())
         .on_hover_text(tr(
@@ -1690,4 +1753,78 @@ fn death_skull_is_visible_at_cursor_and_wins_over_nearby_position_samples() {
             assert_eq!(seek, Some(10.));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn location_chart_toggles_visible_totals_and_snaps_to_earlier_cursor() {
+    let data:ActivityAnalytics=serde_json::from_value(serde_json::json!({"zones":[{"zone":"top","seconds":15.},{"zone":"bot","seconds":45.},{"zone":"unknown","seconds":900.}],"zone_history":[{"zone":"top","seconds":15.,"until":15.},{"zone":"bot","seconds":45.,"until":60.}]})).unwrap();
+    let ctx = egui::Context::default();
+    let input = |time, events| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(400., 300.))),
+        time: Some(time),
+        events,
+        ..Default::default()
+    };
+    let draw = |time, cursor, match_id, events| {
+        ctx.run(input(time, events), |ctx| {
+            egui::CentralPanel::default()
+                .show(ctx, |ui| location_chart(ui, &data, cursor, Some(match_id)));
+        })
+    };
+    let totals = || {
+        ctx.data(|d| {
+            d.get_temp::<(f64, f64, f32, f32)>(egui::Id::new("location-chart-visible"))
+                .unwrap()
+        })
+    };
+    let badge = |key: Option<&str>| {
+        ctx.data(|d| {
+            d.get_temp::<egui::Rect>(egui::Id::new(("category-badge", key)))
+                .unwrap()
+        })
+        .center()
+    };
+    let click = |t, key| {
+        let at = badge(key);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let _ = draw(
+            t,
+            None,
+            "match-a",
+            vec![egui::Event::PointerMoved(at), press(true)],
+        );
+        let _ = draw(t + 0.01, None, "match-a", vec![press(false)]);
+    };
+    let _ = draw(0., None, "match-a", vec![]);
+    let _ = draw(0.1, None, "match-a", vec![]);
+    assert_eq!((totals().0, totals().1), (60., 60.));
+    click(0.2, Some("bot"));
+    assert_eq!(totals().0, 15.);
+    click(0.4, Some("top"));
+    assert_eq!(totals().0, 0.);
+    let _ = draw(0.7, None, "match-a", vec![]);
+    assert!(totals().2 < 0.1);
+    click(0.8, None);
+    assert_eq!(totals().0, 60.);
+    let early = draw(0.81, Some(20.), "match-a", vec![]);
+    assert_eq!((totals().0, totals().1), (15., 15.));
+    assert!(
+        !early
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.fill==LOCATION_COLORS[2].1)),
+        "future bottom lane visible after rewind"
+    );
+    click(1.0, Some("bot"));
+    assert_eq!(totals().0, 15.);
+    let _ = draw(1.2, None, "match-b", vec![]);
+    assert_eq!(totals().0, 60.);
+    let _ = draw(1.3, None, "match-a", vec![]);
+    assert_eq!(totals().0, 15.);
 }

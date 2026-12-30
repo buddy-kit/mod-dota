@@ -695,7 +695,7 @@ fn hero_cell(ui: &mut Ui, slot: usize, p: &PlayerStats, icons: &mut dyn Icons) {
     });
 }
 #[path = "advanced_ui.rs"]
-mod advanced_ui;
+pub(crate) mod advanced_ui;
 fn stats_surface() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::SURFACE.gamma_multiply(0.55))

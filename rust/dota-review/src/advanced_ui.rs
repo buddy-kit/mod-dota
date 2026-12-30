@@ -3,7 +3,7 @@ use crate::advanced_stats::{ProgressPlayer, TimedIcon};
 /// Reserve identical chart columns for every row. Value width is measured
 /// across the entire group, not from the current hero or current number.
 #[derive(Clone, Copy)]
-pub(super) struct BarColumns {
+pub(crate) struct BarColumns {
     art: f32,
     label: f32,
     start: f32,
@@ -12,7 +12,7 @@ pub(super) struct BarColumns {
     gap: f32,
 }
 impl BarColumns {
-    pub(super) fn new(width: f32, value_width: f32, portrait: f32, max_name: f32) -> Self {
+    pub(crate) fn new(width: f32, value_width: f32, portrait: f32, max_name: f32) -> Self {
         let width = width.max(1.);
         let gap = 5_f32.min(width * 0.035);
         let art = portrait.min(width * 0.24);
@@ -42,20 +42,20 @@ impl BarColumns {
             vec2(self.label, row.height()),
         )
     }
-    pub(super) fn plot(self, row: egui::Rect, height: f32) -> egui::Rect {
+    pub(crate) fn plot(self, row: egui::Rect, height: f32) -> egui::Rect {
         egui::Rect::from_min_size(
             pos2(row.left() + self.start, row.center().y - height / 2.),
             vec2(self.end - self.start, height),
         )
     }
-    pub(super) fn value(self, row: egui::Rect) -> egui::Rect {
+    pub(crate) fn value(self, row: egui::Rect) -> egui::Rect {
         egui::Rect::from_min_max(
             pos2(row.left() + self.end + self.gap, row.top()),
             pos2(row.left() + self.width, row.bottom()),
         )
     }
 }
-pub(super) fn bar_label(
+pub(crate) fn bar_label(
     p: &egui::Painter,
     rect: egui::Rect,
     text: &str,
@@ -83,7 +83,7 @@ pub(super) fn bar_label(
         color,
     );
 }
-pub(super) fn bar_value_width(ui: &Ui, values: impl Iterator<Item = String>) -> f32 {
+pub(crate) fn bar_value_width(ui: &Ui, values: impl Iterator<Item = String>) -> f32 {
     let font = egui::FontId::monospace(11.);
     values
         .map(|v| {
@@ -98,7 +98,7 @@ pub(super) fn bar_value_width(ui: &Ui, values: impl Iterator<Item = String>) -> 
 /// A chart-local filter: identity incorporates its UI scope, exact category
 /// type, and a deterministic match-data fallback when callers have no ID.
 #[derive(Clone)]
-pub(super) struct CategoryFilter {
+pub(crate) struct CategoryFilter {
     pub(super) id: egui::Id,
     hidden: std::collections::BTreeSet<String>,
 }
@@ -116,11 +116,14 @@ impl CategoryFilter {
             player.deaths.hash(&mut h);
             player.assists.hash(&mut h);
         }
-        let id = ui.id().with(("category-filter", chart, h.finish()));
+        Self::new_scoped(ui, chart, h.finish())
+    }
+    pub(crate) fn new_scoped(ui: &Ui, chart: &str, identity: impl std::hash::Hash) -> Self {
+        let id = ui.id().with(("category-filter", chart, identity));
         let hidden = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         Self { id, hidden }
     }
-    pub(super) fn visible(&self, key: &str) -> bool {
+    pub(crate) fn visible(&self, key: &str) -> bool {
         !self.hidden.contains(key)
     }
     pub(super) fn save(&self, ui: &Ui) {
@@ -140,19 +143,46 @@ impl CategoryFilter {
         value: u64,
         max: u64,
     ) -> f32 {
-        let target = if self.visible(key) {
-            (value as f64 / max.max(1) as f64).clamp(0., 1.) as f32
+        self.animated_ratio(ui, row, key, value as f64 / max.max(1) as f64, true)
+    }
+    /// Only animate category filter changes on the same dataset. A timeline
+    /// seek must snap so an earlier cursor never shows future observations.
+    pub(crate) fn same_sample(&self, ui: &Ui, sample: impl std::hash::Hash) -> bool {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sample.hash(&mut h);
+        let value = h.finish();
+        let id = self.id.with("sample");
+        ui.data_mut(|d| {
+            let old = d.get_temp::<u64>(id);
+            d.insert_temp(id, value);
+            old == Some(value)
+        })
+    }
+    pub(crate) fn animated_ratio(
+        &self,
+        ui: &Ui,
+        row: usize,
+        key: &str,
+        ratio: f64,
+        animate: bool,
+    ) -> f32 {
+        let target = if self.visible(key) && ratio.is_finite() {
+            ratio.clamp(0., 1.) as f32
         } else {
             0.
         };
-        ui.ctx()
-            .animate_value_with_time(self.id.with(("segment", row, key)), target, 0.12)
-            .clamp(0., 1.)
+        let value = ui.ctx().animate_value_with_time(
+            self.id.with(("segment", row, key)),
+            target,
+            if animate { 0.12 } else { 0. },
+        );
+        if animate { value.clamp(0., 1.) } else { target }
     }
 }
 /// Measure and wrap interactive badges strictly within the plot lane. Category
 /// colors and ordering are independent of the filter, so toggles don't jump.
-pub(super) fn category_badges(
+pub(crate) fn category_badges(
     ui: &mut Ui,
     columns: BarColumns,
     categories: &[(&str, &str, Color32)],
