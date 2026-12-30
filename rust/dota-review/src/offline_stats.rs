@@ -1164,8 +1164,19 @@ fn bar_compare(
         ui.label(RichText::new(metric_title(ui, title)).size(13.).strong());
         let max = values.iter().flatten().copied().fold(0., f64::max).max(1.);
         let width = ui.available_width().max(1.);
-        let gap = 6.;
-        let col = (width - gap) * 0.5;
+        let gap = 6_f32.min(width * 0.1);
+        let col = ((width - gap) * 0.5).max(1.);
+        let columns = advanced_ui::BarColumns::new(
+            col,
+            advanced_ui::bar_value_width(
+                ui,
+                values
+                    .iter()
+                    .map(|v| v.map(fmt).unwrap_or_else(|| "-".into())),
+            ),
+            27.,
+            if col > 205. { 100. } else { 0. },
+        );
         let height = 20.;
         let (rect, _) = ui.allocate_exact_size(vec2(width, 5. * height), egui::Sense::hover());
         for team in 0..2 {
@@ -1180,7 +1191,7 @@ fn bar_compare(
                 let top = rect.top() + r as f32 * height;
                 let row = egui::Rect::from_min_size(pos2(left, top), vec2(col, height));
                 let painter = ui.painter().with_clip_rect(row);
-                let portrait = egui::Rect::from_min_size(row.min + vec2(1., 1.), vec2(27., 17.));
+                let portrait = columns.art(row, 17.);
                 let title = s.players[i]
                     .hero
                     .as_deref()
@@ -1197,38 +1208,15 @@ fn bar_compare(
                 }
                 let val = values[i].map(fmt).unwrap_or_else(|| "–".into());
                 let num = egui::FontId::monospace(11.);
-                let val_width = painter
-                    .layout_no_wrap(val.clone(), num.clone(), theme::PAPER)
-                    .size()
-                    .x
-                    + 4.;
-                let available = (row.width() - 32. - val_width).max(1.);
-                let name_width = if col > 205. {
-                    (available * 0.52).min(100.)
-                } else {
-                    0.
-                };
-                if name_width > 0. {
-                    let text = egui::Rect::from_min_size(
-                        row.min + vec2(31., 0.),
-                        vec2(name_width, height),
-                    );
-                    let p = painter.with_clip_rect(text);
-                    p.text(
-                        text.left_center(),
-                        Align2::LEFT_CENTER,
-                        &title,
-                        egui::FontId::proportional(10.5),
-                        team_color(i),
-                    );
-                }
-                let bar = egui::Rect::from_min_max(
-                    pos2(left + 31. + name_width, top + 7.),
-                    pos2(
-                        (row.right() - val_width - 3.).max(left + 32. + name_width),
-                        top + 13.,
-                    ),
+                advanced_ui::bar_label(
+                    &painter,
+                    columns.label(row),
+                    &title,
+                    egui::FontId::proportional(10.5),
+                    team_color(i),
+                    false,
                 );
+                let bar = columns.plot(row, 6.);
                 painter.rect_filled(bar, 2., theme::EDGE.gamma_multiply(0.25));
                 if let Some(v) = values[i] {
                     painter.rect_filled(
@@ -1240,13 +1228,7 @@ fn bar_compare(
                         team_color(i),
                     );
                 }
-                painter.text(
-                    row.right_center() - vec2(1., 0.),
-                    Align2::RIGHT_CENTER,
-                    &val,
-                    num,
-                    theme::PAPER,
-                );
+                advanced_ui::bar_label(&painter, columns.value(row), &val, num, theme::PAPER, true);
                 ui.interact(row, ui.id().with((title.as_str(), i)), egui::Sense::hover())
                     .on_hover_text(format!("{title}: {val}"));
                 #[cfg(test)]
@@ -1257,45 +1239,112 @@ fn bar_compare(
         }
     });
 }
-fn damage_mix(ui: &mut Ui, p: &PlayerStats, max: u64, evidence: bool) {
-    if !evidence {
-        ui.weak("—");
-        return;
-    }
-    let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width().max(80.), 13.),
-        egui::Sense::hover(),
+const DAMAGE_MIX: [(&str, Color32); 4] = [
+    ("Physical", PHYSICAL),
+    ("Magical", MAGICAL),
+    ("Pure", PURE),
+    ("Other damage", OTHER),
+];
+fn damage_values(p: &PlayerStats) -> [u64; 4] {
+    [p.physical, p.magical, p.pure, p.other_damage]
+}
+fn damage_total(filter: &advanced_ui::CategoryFilter, values: [u64; 4]) -> u64 {
+    filter.total(DAMAGE_MIX.iter().zip(values).map(|((key, _), v)| (*key, v)))
+}
+fn damage_mix_tooltip(ui: &Ui, filter: &advanced_ui::CategoryFilter, values: [u64; 4]) -> String {
+    let mut text = format!(
+        "{}: {}",
+        tr(ui, "Total"),
+        number_text(damage_total(filter, values))
     );
-    ui.painter().rect_filled(r, 2., theme::INK);
+    for ((key, _), v) in DAMAGE_MIX
+        .into_iter()
+        .zip(values)
+        .filter(|((key, _), _)| filter.visible(key))
+    {
+        text.push_str(&format!("\n{}: {}", tr(ui, key), number_text(v)));
+    }
+    text
+}
+/// Draw the common damage mix, optionally showing normalized team percentages.
+fn paint_damage_mix(
+    ui: &Ui,
+    painter: &egui::Painter,
+    r: egui::Rect,
+    slot: usize,
+    values: [u64; 4],
+    max: u64,
+    filter: &advanced_ui::CategoryFilter,
+    percent: bool,
+) {
+    painter.rect_filled(r, 2., theme::INK);
     let mut start = r.left();
-    for (value, color) in [
-        (p.physical, PHYSICAL),
-        (p.magical, MAGICAL),
-        (p.pure, PURE),
-        (p.other_damage, OTHER),
-    ] {
-        let end = (start + r.width() * (value as f32 / max.max(1) as f32)).min(r.right());
+    for ((key, color), value) in DAMAGE_MIX.into_iter().zip(values) {
+        let end = (start + r.width() * filter.animated_fraction(ui, slot, key, value, max))
+            .min(r.right());
         if end > start {
-            ui.painter().rect_filled(
+            painter.rect_filled(
                 egui::Rect::from_min_max(pos2(start, r.top()), pos2(end, r.bottom())),
-                0.,
+                1.,
                 color,
             );
+            if percent && end - start > 42. && filter.visible(key) {
+                painter.text(
+                    pos2((start + end) / 2., r.center().y),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}%", 100. * value as f64 / max.max(1) as f64),
+                    egui::FontId::monospace(11.),
+                    theme::CANVAS,
+                );
+            }
         }
         start = end;
     }
-    let lang = crate::i18n::lang(ui);
-    response.on_hover_text(format!(
-        "{}: {}\n{}: {}\n{}: {}\n{}: {}",
-        lang.text("Physical"),
-        number_text(p.physical),
-        lang.text("Magical"),
-        number_text(p.magical),
-        lang.text("Pure"),
-        number_text(p.pure),
-        lang.text("Other damage"),
-        p.other_damage
-    ));
+}
+fn damage_mix(
+    ui: &mut Ui,
+    p: &PlayerStats,
+    slot: usize,
+    max: u64,
+    evidence: bool,
+    filter: &advanced_ui::CategoryFilter,
+    value_width: f32,
+) {
+    if !evidence {
+        ui.weak("-");
+        return;
+    }
+    let width = ui.available_width().max(1.);
+    let columns = advanced_ui::BarColumns::new(width, value_width, 0., 0.);
+    let (row, response) = ui.allocate_exact_size(vec2(width, 19.), egui::Sense::hover());
+    let painter = ui.painter_at(row);
+    let values = damage_values(p);
+    paint_damage_mix(
+        ui,
+        &painter,
+        columns.plot(row, 13.),
+        slot,
+        values,
+        max,
+        filter,
+        false,
+    );
+    advanced_ui::bar_label(
+        &painter,
+        columns.value(row),
+        &number_text(damage_total(filter, values)),
+        egui::FontId::monospace(11.),
+        theme::PAPER,
+        true,
+    );
+    response.on_hover_text(damage_mix_tooltip(ui, filter, values));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(("hero-damage-total", slot)),
+            (damage_total(filter, values), max),
+        )
+    });
 }
 fn unknown_note(ui: &mut Ui) {
     ui.weak(tr(ui, "— = unavailable in replay"));
@@ -1401,66 +1450,72 @@ fn team_damage_mix(ui: &mut Ui, s: &OfflineStats) {
     if !s.evidence.hero_damage {
         return;
     }
+    let mut filter = advanced_ui::CategoryFilter::new(ui, s, "team-damage-mix");
     outline_panel().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(RichText::new(tr(ui, "Team damage composition")).strong());
+        let sums: [[u64; 4]; 2] = std::array::from_fn(|side| {
+            std::array::from_fn(|kind| {
+                s.players[side * 5..side * 5 + 5]
+                    .iter()
+                    .map(|p| damage_values(p)[kind])
+                    .fold(0, u64::saturating_add)
+            })
+        });
+        let width = ui.available_width().max(1.);
+        let columns = advanced_ui::BarColumns::new(
+            width,
+            advanced_ui::bar_value_width(
+                ui,
+                sums.iter()
+                    .map(|a| number_text(a.iter().copied().fold(0, u64::saturating_add))),
+            ),
+            0.,
+            70.,
+        );
+        let labels: Vec<_> = DAMAGE_MIX
+            .iter()
+            .map(|(k, c)| (*k, tr(ui, k).to_owned(), *c))
+            .collect();
+        let badges: Vec<_> = labels
+            .iter()
+            .map(|(k, n, c)| (*k, n.as_str(), *c))
+            .collect();
+        advanced_ui::category_badges(ui, columns, &badges, &mut filter);
         for side in 0..2 {
-            let team = &s.players[side * 5..side * 5 + 5];
-            let sums = [
-                team.iter().map(|p| p.physical).fold(0, u64::saturating_add),
-                team.iter().map(|p| p.magical).fold(0, u64::saturating_add),
-                team.iter().map(|p| p.pure).fold(0, u64::saturating_add),
-                team.iter()
-                    .map(|p| p.other_damage)
-                    .fold(0, u64::saturating_add),
-            ];
-            let total = sums.iter().copied().fold(0, u64::saturating_add);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(70., 19.),
-                    egui::Label::new(
-                        RichText::new(tr(ui, if side == 0 { "Radiant" } else { "Dire" }))
-                            .color(team_color(side * 5)),
-                    ),
-                );
-                let (r, response) = ui.allocate_exact_size(
-                    vec2(ui.available_width().max(1.), 18.),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(r, 3., theme::INK);
-                let mut x = r.left();
-                for (i, color) in [PHYSICAL, MAGICAL, PURE, OTHER].into_iter().enumerate() {
-                    let w = r.width() * (sums[i] as f64 / total.max(1) as f64) as f32;
-                    if w > 0. {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(pos2(x, r.top()), vec2(w, r.height())),
-                            1.,
-                            color,
-                        );
-                        if w > 42. {
-                            ui.painter().text(
-                                pos2(x + w / 2., r.center().y),
-                                Align2::CENTER_CENTER,
-                                format!("{:.0}%", 100. * sums[i] as f64 / total.max(1) as f64),
-                                egui::FontId::monospace(11.),
-                                theme::CANVAS,
-                            );
-                        }
-                        x += w;
-                    }
-                }
-                response.on_hover_text(format!(
-                    "{}: {}\n{}: {}\n{}: {}\n{}: {}",
-                    tr(ui, "Physical"),
-                    number_text(sums[0]),
-                    tr(ui, "Magical"),
-                    number_text(sums[1]),
-                    tr(ui, "Pure"),
-                    number_text(sums[2]),
-                    tr(ui, "Other damage"),
-                    number_text(sums[3])
-                ));
-            });
+            let (row, response) = ui.allocate_exact_size(vec2(width, 21.), egui::Sense::hover());
+            let painter = ui.painter_at(row);
+            let total = damage_total(&filter, sums[side]);
+            advanced_ui::bar_label(
+                &painter,
+                columns.label(row),
+                tr(ui, if side == 0 { "Radiant" } else { "Dire" }),
+                egui::FontId::proportional(12.),
+                team_color(side * 5),
+                false,
+            );
+            paint_damage_mix(
+                ui,
+                &painter,
+                columns.plot(row, 17.),
+                side,
+                sums[side],
+                total,
+                &filter,
+                true,
+            );
+            advanced_ui::bar_label(
+                &painter,
+                columns.value(row),
+                &number_text(total),
+                egui::FontId::monospace(11.),
+                theme::PAPER,
+                true,
+            );
+            response.on_hover_text(damage_mix_tooltip(ui, &filter, sums[side]));
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(("team-damage-total", side)), total));
         }
     });
 }
@@ -1507,19 +1562,31 @@ fn combat(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
         numbers(s, |p| e.hero_healing.then_some(p.hero_healing))
     };
     let building = numbers(s, |p| e.building_damage.then_some(p.building_damage));
-    let max = s.players.iter().map(|p| p.hero_damage).max().unwrap_or(1);
     if mode == 0 {
+        let mut filter = advanced_ui::CategoryFilter::new(ui, s, "hero-damage-mix");
         stats_surface().inner_margin(7.).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (name, c) in [
-                    ("Physical", PHYSICAL),
-                    ("Magical", MAGICAL),
-                    ("Pure", PURE),
-                    ("Other damage", OTHER),
-                ] {
-                    ui.colored_label(c, format!("● {}", tr(ui, name)));
-                }
-            });
+            let labels: Vec<_> = DAMAGE_MIX
+                .iter()
+                .map(|(k, c)| (*k, tr(ui, k).to_owned(), *c))
+                .collect();
+            let badges: Vec<_> = labels
+                .iter()
+                .map(|(k, n, c)| (*k, n.as_str(), *c))
+                .collect();
+            let columns = advanced_ui::BarColumns::new(ui.available_width(), 1., 0., 0.);
+            advanced_ui::category_badges(ui, columns, &badges, &mut filter);
+            let max = s
+                .players
+                .iter()
+                .map(|p| damage_total(&filter, damage_values(p)))
+                .max()
+                .unwrap_or(1);
+            let value_width = advanced_ui::bar_value_width(
+                ui,
+                s.players.iter().map(|p| {
+                    number_text(damage_values(p).into_iter().fold(0, u64::saturating_add))
+                }),
+            );
             data_table(
                 ui,
                 "offline_combat_grid",
@@ -1541,11 +1608,16 @@ fn combat(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
                 |i, col| {
                     if col == 0 {
                         hero_sort(s, i)
+                    } else if col == 8 {
+                        sort_number(
+                            e.hero_damage.then(|| {
+                                damage_total(&filter, damage_values(&s.players[i])) as f64
+                            }),
+                        )
                     } else {
                         sort_number(
-                            [
-                                kills, deaths, assists, dealt, received, healing, building, dealt,
-                            ][col - 1][i],
+                            [kills, deaths, assists, dealt, received, healing, building][col - 1]
+                                [i],
                         )
                     }
                 },
@@ -1558,7 +1630,15 @@ fn combat(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
                     5 => ranked_label(ui, &received, i, integer, RankCue::None),
                     6 => ranked_label(ui, &healing, i, integer, RankCue::Positive),
                     7 => ranked_label(ui, &building, i, integer, RankCue::Positive),
-                    _ => damage_mix(ui, &s.players[i], max, e.hero_damage),
+                    _ => damage_mix(
+                        ui,
+                        &s.players[i],
+                        i,
+                        max,
+                        e.hero_damage,
+                        &filter,
+                        value_width,
+                    ),
                 },
             );
         });

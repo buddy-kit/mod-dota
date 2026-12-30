@@ -1,5 +1,264 @@
 use super::*;
 use crate::advanced_stats::{ProgressPlayer, TimedIcon};
+/// Reserve identical chart columns for every row. Value width is measured
+/// across the entire group, not from the current hero or current number.
+#[derive(Clone, Copy)]
+pub(super) struct BarColumns {
+    art: f32,
+    label: f32,
+    start: f32,
+    end: f32,
+    width: f32,
+    gap: f32,
+}
+impl BarColumns {
+    pub(super) fn new(width: f32, value_width: f32, portrait: f32, max_name: f32) -> Self {
+        let width = width.max(1.);
+        let gap = 5_f32.min(width * 0.035);
+        let art = portrait.min(width * 0.24);
+        let value = value_width.max(1.).min(width * 0.30);
+        let remaining = (width - art - value - 3. * gap).max(0.);
+        let label = (remaining * 0.38).min(max_name);
+        let start = art + gap + if label > 0. { label + gap } else { 0. };
+        let end = (width - value - gap).max(start);
+        Self {
+            art,
+            label,
+            start,
+            end,
+            width,
+            gap,
+        }
+    }
+    pub(super) fn art(self, row: egui::Rect, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(
+            pos2(row.left(), row.center().y - height.min(row.height()) / 2.),
+            vec2(self.art, height.min(row.height())),
+        )
+    }
+    pub(super) fn label(self, row: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_size(
+            pos2(row.left() + self.art + self.gap, row.top()),
+            vec2(self.label, row.height()),
+        )
+    }
+    pub(super) fn plot(self, row: egui::Rect, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(
+            pos2(row.left() + self.start, row.center().y - height / 2.),
+            vec2(self.end - self.start, height),
+        )
+    }
+    pub(super) fn value(self, row: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(
+            pos2(row.left() + self.end + self.gap, row.top()),
+            pos2(row.left() + self.width, row.bottom()),
+        )
+    }
+}
+pub(super) fn bar_label(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    right: bool,
+) {
+    if rect.width() <= 0. {
+        return;
+    }
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, rect.width());
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = p.layout_job(job);
+    let x = if right {
+        rect.right() - galley.size().x
+    } else {
+        rect.left()
+    };
+    p.galley(
+        pos2(x, rect.center().y - galley.size().y / 2.),
+        galley,
+        color,
+    );
+}
+pub(super) fn bar_value_width(ui: &Ui, values: impl Iterator<Item = String>) -> f32 {
+    let font = egui::FontId::monospace(11.);
+    values
+        .map(|v| {
+            ui.painter()
+                .layout_no_wrap(v, font.clone(), theme::PAPER)
+                .size()
+                .x
+        })
+        .fold(0., f32::max)
+        + 4.
+}
+/// A chart-local filter: identity incorporates its UI scope, exact category
+/// type, and a deterministic match-data fallback when callers have no ID.
+#[derive(Clone)]
+pub(super) struct CategoryFilter {
+    pub(super) id: egui::Id,
+    hidden: std::collections::BTreeSet<String>,
+}
+impl CategoryFilter {
+    pub(super) fn new(ui: &Ui, s: &OfflineStats, chart: &str) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.first_clock.map(f64::to_bits).hash(&mut h);
+        s.last_clock.map(f64::to_bits).hash(&mut h);
+        for player in &s.players {
+            player.hero.hash(&mut h);
+            player.total_gold.hash(&mut h);
+            player.total_xp.hash(&mut h);
+            player.kills.hash(&mut h);
+            player.deaths.hash(&mut h);
+            player.assists.hash(&mut h);
+        }
+        let id = ui.id().with(("category-filter", chart, h.finish()));
+        let hidden = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        Self { id, hidden }
+    }
+    pub(super) fn visible(&self, key: &str) -> bool {
+        !self.hidden.contains(key)
+    }
+    pub(super) fn save(&self, ui: &Ui) {
+        ui.data_mut(|d| d.insert_temp(self.id, self.hidden.clone()));
+    }
+    pub(super) fn total<'a>(&self, values: impl Iterator<Item = (&'a str, u64)>) -> u64 {
+        values
+            .filter(|(k, _)| self.visible(k))
+            .map(|(_, v)| v)
+            .fold(0, u64::saturating_add)
+    }
+    pub(super) fn animated_fraction(
+        &self,
+        ui: &Ui,
+        row: usize,
+        key: &str,
+        value: u64,
+        max: u64,
+    ) -> f32 {
+        let target = if self.visible(key) {
+            (value as f64 / max.max(1) as f64).clamp(0., 1.) as f32
+        } else {
+            0.
+        };
+        ui.ctx()
+            .animate_value_with_time(self.id.with(("segment", row, key)), target, 0.12)
+            .clamp(0., 1.)
+    }
+}
+/// Measure and wrap interactive badges strictly within the plot lane. Category
+/// colors and ordering are independent of the filter, so toggles don't jump.
+pub(super) fn category_badges(
+    ui: &mut Ui,
+    columns: BarColumns,
+    categories: &[(&str, &str, Color32)],
+    filter: &mut CategoryFilter,
+) {
+    let font = egui::FontId::proportional(11.);
+    let width = (columns.end - columns.start).max(1.);
+    let line = 20.;
+    let mut x = 0.;
+    let mut row = 0;
+    let mut items = Vec::new();
+    for (key, name, color) in categories
+        .iter()
+        .map(|(k, n, c)| (Some(*k), *n, *c))
+        .chain(std::iter::once((None, "All", theme::PAPER)))
+    {
+        let w = (ui
+            .painter()
+            .layout_no_wrap(name.into(), font.clone(), color)
+            .size()
+            .x
+            + 12.)
+            .min(width);
+        if x > 0. && x + w > width {
+            row += 1;
+            x = 0.;
+        }
+        items.push((key, name, color, x, row, w));
+        x += w + 5.;
+    }
+    let (r, _) = ui.allocate_exact_size(
+        vec2(columns.width, (row + 1) as f32 * line),
+        egui::Sense::hover(),
+    );
+    for (key, name, color, x, row, w) in items {
+        let cell = egui::Rect::from_min_size(
+            r.min + vec2(columns.start + x, row as f32 * line),
+            vec2(w, line - 3.),
+        );
+        let response = ui.interact(cell, filter.id.with(("badge", key)), egui::Sense::click());
+        if response.clicked() {
+            if let Some(key) = key {
+                if !filter.hidden.remove(key) {
+                    filter.hidden.insert(key.to_owned());
+                }
+            } else {
+                filter.hidden.clear();
+            }
+        }
+        if let Some(key) = key {
+            if response.secondary_clicked() {
+                filter.hidden = categories
+                    .iter()
+                    .map(|(k, _, _)| *k)
+                    .filter(|k| *k != key)
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+        let active = key.map_or(filter.hidden.is_empty(), |k| filter.visible(k));
+        let fill = if active {
+            color.gamma_multiply(if response.hovered() { 0.30 } else { 0.20 })
+        } else {
+            theme::INK
+        };
+        ui.painter().rect(
+            cell,
+            4.,
+            fill,
+            Stroke::new(
+                1_f32,
+                color.gamma_multiply(if active { 0.95 } else { 0.35 }),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        bar_label(
+            ui.painter(),
+            cell.shrink2(vec2(5., 0.)),
+            name,
+            font.clone(),
+            if active {
+                color
+            } else {
+                theme::PAPER.gamma_multiply(0.5)
+            },
+            false,
+        );
+        response.on_hover_text(if key.is_some() {
+            format!("{name}: click to toggle; right-click to isolate")
+        } else {
+            "Show all categories".into()
+        });
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new(("category-badge", key)), cell));
+    }
+    filter.save(ui);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("source-legend"),
+            (r.left() + columns.start, r.left() + columns.end, r),
+        )
+    });
+}
+
 fn portrait(
     ui: &mut Ui,
     s: &OfflineStats,
@@ -692,14 +951,22 @@ pub(super) fn damage_sources(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icon
                 .show(ui, |ui| {
                     ui.columns(cols, |columns| {
                         for (column, chunk) in columns.iter_mut().zip(entries.chunks(n)) {
+                            let layout = BarColumns::new(
+                                column.available_width(),
+                                bar_value_width(
+                                    column,
+                                    entries.iter().map(|(_, v)| number_text(*v)),
+                                ),
+                                25.,
+                                132.,
+                            );
                             for &(name, value) in chunk {
                                 let (r, response) = column.allocate_exact_size(
                                     vec2(column.available_width().max(1.), 19.),
                                     egui::Sense::hover(),
                                 );
                                 let painter = column.painter_at(r);
-                                let art =
-                                    egui::Rect::from_min_size(r.min + vec2(1., 1.), vec2(25., 17.));
+                                let art = layout.art(r, 17.);
                                 paint_item(
                                     column,
                                     &painter,
@@ -711,28 +978,15 @@ pub(super) fn damage_sources(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icon
                                 let label = human_name(name);
                                 let v = number_text(value);
                                 let font = egui::FontId::monospace(11.);
-                                let nw = painter
-                                    .layout_no_wrap(v.clone(), font.clone(), theme::PAPER)
-                                    .size()
-                                    .x
-                                    + 5.;
-                                let name_w = (r.width() * 0.43).clamp(35., 132.);
-                                let nr = egui::Rect::from_min_size(
-                                    r.min + vec2(30., 0.),
-                                    vec2(name_w, 19.),
-                                );
-                                painter.with_clip_rect(nr).text(
-                                    nr.left_center(),
-                                    Align2::LEFT_CENTER,
+                                bar_label(
+                                    &painter,
+                                    layout.label(r),
                                     &label,
                                     egui::FontId::proportional(11.),
                                     theme::PAPER,
+                                    false,
                                 );
-                                let x = r.left() + 30. + name_w + 3.;
-                                let bar = egui::Rect::from_min_max(
-                                    pos2(x, r.top() + 7.),
-                                    pos2((r.right() - nw).max(x + 1.), r.bottom() - 6.),
-                                );
+                                let bar = layout.plot(r, 6.);
                                 painter.rect_filled(bar, 2., theme::EDGE.gamma_multiply(0.35));
                                 painter.rect_filled(
                                     egui::Rect::from_min_size(
@@ -742,13 +996,7 @@ pub(super) fn damage_sources(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icon
                                     2.,
                                     team_color(i),
                                 );
-                                painter.text(
-                                    r.right_center(),
-                                    Align2::RIGHT_CENTER,
-                                    &v,
-                                    font,
-                                    theme::PAPER,
-                                );
+                                bar_label(&painter, layout.value(r), &v, font, theme::PAPER, true);
                                 response.on_hover_ui(|ui| {
                                     ui.strong(format!("{label}: {v}"));
                                     if let Some(src) =
@@ -1020,7 +1268,8 @@ pub(super) fn income(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
     let mut categories: BTreeMap<&str, u64> = BTreeMap::new();
     for row in data {
         for (k, v) in row {
-            *categories.entry(k).or_default() += v;
+            let total = categories.entry(k).or_default();
+            *total = total.saturating_add(*v);
         }
     }
     let mut categories: Vec<_> = categories.into_iter().collect();
@@ -1029,46 +1278,95 @@ pub(super) fn income(ui: &mut Ui, s: &OfflineStats, icons: &mut dyn Icons) {
         ui.weak("No income events in this replay");
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        for (i, (k, _)) in categories.iter().enumerate() {
-            ui.colored_label(COLORS[i % 10], *k);
-        }
-    });
-    let max = data.iter().map(count_sum).max().unwrap_or(1).max(1);
+    let badges: Vec<_> = categories
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (*name, *name, COLORS[i % 10]))
+        .collect();
+    let mut filter = CategoryFilter::new(ui, s, if xp { "xp-sources" } else { "gold-sources" });
     stats_surface().inner_margin(5.).show(ui, |ui| {
+        let width = ui.available_width().max(1.);
+        let columns = BarColumns::new(
+            width,
+            bar_value_width(ui, data.iter().map(|row| number_text(count_sum(row)))),
+            32.,
+            126.,
+        );
+        category_badges(ui, columns, &badges, &mut filter);
+        let totals: [u64; 10] =
+            std::array::from_fn(|i| filter.total(data[i].iter().map(|(k, v)| (k.as_str(), *v))));
+        let max = totals.iter().copied().max().unwrap_or(1).max(1);
         for i in 0..10 {
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(155., 24.),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| hero_cell(ui, i, &s.players[i], icons),
-                );
-                let (r, res) = ui.allocate_exact_size(
-                    vec2((ui.available_width() - 70.).max(60.), 17.),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(r, 3., theme::INK);
-                let mut x = r.left();
-                let mut text = String::new();
-                for (j, (k, _)) in categories.iter().enumerate() {
-                    let n = data[i].get(*k).copied().unwrap_or(0);
-                    let w = r.width() * n as f32 / max as f32;
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(pos2(x, r.top()), vec2(w, r.height())),
+            let (row, response) = ui.allocate_exact_size(vec2(width, 24.), egui::Sense::hover());
+            let painter = ui.painter_at(row);
+            let portrait = columns.art(row, 20.);
+            let player = &s.players[i];
+            let title = player
+                .hero
+                .as_deref()
+                .map(human_name)
+                .unwrap_or_else(|| format!("#{}", i + 1));
+            if let Some(texture) = player
+                .hero
+                .as_deref()
+                .and_then(|hero| icons.get(ui.ctx(), "heroes", hero))
+            {
+                crate::icons::paint_fitted(&painter, portrait, &texture, Color32::WHITE);
+            } else {
+                painter.rect_filled(portrait, 2., team_color(i).gamma_multiply(0.35));
+            }
+            bar_label(
+                &painter,
+                columns.label(row),
+                &title,
+                egui::FontId::proportional(13.),
+                team_color(i),
+                false,
+            );
+            let r = columns.plot(row, 17.);
+            painter.rect_filled(r, 3., theme::INK);
+            let mut x = r.left();
+            let mut tooltip = String::new();
+            for (j, (k, _)) in categories.iter().enumerate() {
+                let n = data[i].get(*k).copied().unwrap_or(0);
+                let end =
+                    (x + r.width() * filter.animated_fraction(ui, i, k, n, max)).min(r.right());
+                if end > x {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(pos2(x, r.top()), pos2(end, r.bottom())),
                         0.,
                         COLORS[j % 10],
                     );
-                    x += w;
-                    if n > 0 {
-                        text.push_str(&format!(
-                            "{} {k}: {}\n",
-                            crate::phosphor::glyph(if xp { "lightning" } else { "coins" }),
-                            number_text(n)
-                        ));
-                    }
+                    x = end;
                 }
-                res.on_hover_text(text);
-                ui.monospace(number_text(count_sum(&data[i])));
+                if n > 0 && filter.visible(k) {
+                    tooltip.push_str(&format!(
+                        "{} {k}: {}\n",
+                        crate::phosphor::glyph(if xp { "lightning" } else { "coins" }),
+                        number_text(n)
+                    ));
+                }
+            }
+            let total = number_text(totals[i]);
+            bar_label(
+                &painter,
+                columns.value(row),
+                &total,
+                egui::FontId::monospace(11.),
+                theme::PAPER,
+                true,
+            );
+            response.on_hover_text(format!("{title}: {total}\n{tooltip}"));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new(("source-bar-total", i)),
+                    (totals[i], max, x - r.left()),
+                );
+                d.insert_temp(
+                    egui::Id::new(("source-bar-row", i)),
+                    (row, portrait, columns.label(row), r, columns.value(row)),
+                )
             });
         }
     });
@@ -1979,5 +2277,245 @@ mod fight_renderer_tests {
                 "existing fight picker remains interactive"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod source_bar_tests {
+    use super::*;
+    struct NoIcons;
+    impl Icons for NoIcons {
+        fn get(&mut self, _: &egui::Context, _: &str, _: &str) -> Option<egui::TextureHandle> {
+            None
+        }
+    }
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        // dota-review intentionally disables egui default-font assets; use a
+        // real bundled font so text widths/wrapping are exercised in this test.
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "fixture".into(),
+            egui::FontData::from_static(include_bytes!(
+                "../../app/assets/cormorant-sc/CormorantSC-SemiBold.ttf"
+            ))
+            .into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "fixture".into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "fixture".into());
+        ctx.set_fonts(fonts);
+        ctx
+    }
+    fn fixture() -> OfflineStats {
+        let mut s = OfflineStats::default();
+        for (i, p) in s.players.iter_mut().enumerate() {
+            p.hero = Some(
+                if i % 2 == 0 {
+                    "keeper_of_the_light"
+                } else {
+                    "axe"
+                }
+                .into(),
+            );
+        }
+        s.players[0].total_gold = Some(1000);
+        s.players[1].total_gold = Some(200);
+        s.advanced.income[0].insert("Hero kills".into(), 900);
+        s.advanced.income[0].insert("Lane creeps".into(), 100);
+        s.advanced.income[1].insert("Lane creeps".into(), 200);
+        s.advanced.experience[0].insert("Hero kills".into(), 600);
+        s.advanced.experience[0].insert("Lane creeps".into(), 50);
+        s.players[0].physical = 900;
+        s.players[0].magical = 100;
+        s.players[5].magical = 200;
+        s.evidence.hero_damage = true;
+        s
+    }
+    type Row = (egui::Rect, egui::Rect, egui::Rect, egui::Rect, egui::Rect);
+    fn row(ctx: &egui::Context, i: usize) -> Row {
+        ctx.data(|d| d.get_temp(egui::Id::new(("source-bar-row", i))).unwrap())
+    }
+    fn total(ctx: &egui::Context, i: usize) -> (u64, u64, f32) {
+        ctx.data(|d| d.get_temp(egui::Id::new(("source-bar-total", i))).unwrap())
+    }
+    fn badge(ctx: &egui::Context, key: Option<&str>) -> egui::Pos2 {
+        ctx.data(|d| {
+            d.get_temp::<egui::Rect>(egui::Id::new(("category-badge", key)))
+                .unwrap()
+        })
+        .center()
+    }
+    fn input(width: f32, t: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(width, 700.))),
+            time: Some(t),
+            events,
+            ..Default::default()
+        }
+    }
+    fn press(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+    fn draw(ctx: &egui::Context, s: &OfflineStats, width: f32, t: f64, events: Vec<egui::Event>) {
+        let _ = ctx.run(input(width, t, events), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| income(ui, s, &mut NoIcons));
+        });
+    }
+    fn click(ctx: &egui::Context, s: &OfflineStats, width: f32, t: f64, at: egui::Pos2) {
+        draw(
+            ctx,
+            s,
+            width,
+            t,
+            vec![egui::Event::PointerMoved(at), press(at, true)],
+        );
+        draw(ctx, s, width, t + 0.01, vec![press(at, false)]);
+    }
+    #[test]
+    fn income_legend_and_rows_align_and_wrap_on_narrow_view() {
+        let mut s = fixture();
+        for i in 0..5 {
+            s.advanced.income[2].insert(format!("Other category {i}"), i as u64 + 1);
+        }
+        for width in [320., 1000.] {
+            let ctx = context();
+            draw(&ctx, &s, width, 0., vec![]);
+            draw(&ctx, &s, width, 0.1, vec![]);
+            let first = row(&ctx, 0);
+            for i in 1..10 {
+                let r = row(&ctx, i);
+                assert!((r.3.left() - first.3.left()).abs() < 0.1);
+                assert!((r.3.width() - first.3.width()).abs() < 0.1);
+                assert_eq!(r.1.size(), first.1.size());
+                assert!(r.2.right() < r.3.left());
+                assert!(r.3.right() < r.4.left());
+                assert!(r.4.right() <= r.0.right() + 0.1);
+            }
+            let (left, right, legend): (f32, f32, egui::Rect) =
+                ctx.data(|d| d.get_temp(egui::Id::new("source-legend")).unwrap());
+            assert!((left - first.3.left()).abs() < 0.1);
+            assert!((right - first.3.right()).abs() < 0.1);
+            let first_badge = ctx.data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("category-badge", Some("Hero kills"))))
+                    .unwrap()
+            });
+            assert!((first_badge.left() - left).abs() < 0.1);
+            assert!(
+                legend.height() >= if width < 400. { 40. } else { 20. },
+                "viewport {width}, legend {legend:?}, plot {left}..{right}, row {first:?}"
+            );
+        }
+    }
+    #[test]
+    fn income_filter_changes_actual_totals_scale_and_isolates_modes() {
+        let s = fixture();
+        let ctx = context();
+        let w = 900.;
+        draw(&ctx, &s, w, 0., vec![]);
+        draw(&ctx, &s, w, 0.10, vec![]);
+        let plot = row(&ctx, 0).3.width();
+        assert_eq!((total(&ctx, 0).0, total(&ctx, 0).1), (1000, 1000));
+        click(&ctx, &s, w, 0.2, badge(&ctx, Some("Hero kills")));
+        assert_eq!((total(&ctx, 0).0, total(&ctx, 0).1), (100, 200));
+        draw(&ctx, &s, w, 0.25, vec![]);
+        let moving = total(&ctx, 0).2;
+        assert!(
+            moving > plot * 0.5 && moving < plot + 0.1,
+            "animation {moving} plot {plot}"
+        );
+        draw(&ctx, &s, w, 0.6, vec![]);
+        assert!((total(&ctx, 0).2 - plot * 0.5).abs() < 0.2);
+        assert!((total(&ctx, 1).2 - plot).abs() < 0.2);
+        click(&ctx, &s, w, 0.7, badge(&ctx, Some("Lane creeps")));
+        draw(&ctx, &s, w, 1.0, vec![]);
+        assert_eq!(total(&ctx, 0).0, 0);
+        assert!(total(&ctx, 0).2 < 0.1);
+        let xp = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("submode-test", "income-kind", 1)))
+                    .unwrap()
+            })
+            .center();
+        click(&ctx, &s, w, 1.1, xp);
+        assert_eq!(total(&ctx, 0).0, 650);
+        let gold = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("submode-test", "income-kind", 0)))
+                    .unwrap()
+            })
+            .center();
+        click(&ctx, &s, w, 1.2, gold);
+        assert_eq!(total(&ctx, 0).0, 0);
+        // Different replay fingerprint gets its own default-visible state.
+        let mut other = s.clone();
+        other.first_clock = Some(-100.);
+        draw(&ctx, &other, w, 1.3, vec![]);
+        assert_eq!(total(&ctx, 0).0, 1000);
+        draw(&ctx, &s, w, 1.4, vec![]);
+        assert_eq!(total(&ctx, 0).0, 0);
+        click(&ctx, &s, w, 1.5, badge(&ctx, None));
+        assert_eq!(total(&ctx, 0).0, 1000);
+    }
+    #[test]
+    fn team_damage_mix_filter_updates_visible_totals() {
+        let s = fixture();
+        let ctx = context();
+        let draw = |t, events| {
+            let _ = ctx.run(input(600., t, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| super::super::team_damage_mix(ui, &s));
+            });
+        };
+        let total = |side: usize| {
+            ctx.data(|d| {
+                d.get_temp::<u64>(egui::Id::new(("team-damage-total", side)))
+                    .unwrap()
+            })
+        };
+        draw(0., vec![]);
+        draw(0.1, vec![]);
+        assert_eq!(total(0), 1000);
+        let at = badge(&ctx, Some("Physical"));
+        draw(0.2, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        draw(0.21, vec![press(at, false)]);
+        assert_eq!(total(0), 100);
+        assert_eq!(total(1), 200);
+    }
+    #[test]
+    fn combat_summary_filter_updates_damage_mix_rows() {
+        let s = fixture();
+        let ctx = context();
+        let draw = |t, events| {
+            let _ = ctx.run(input(1400., t, events), |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| super::super::combat(ui, &s, &mut NoIcons));
+            });
+        };
+        let total = |slot: usize| {
+            ctx.data(|d| {
+                d.get_temp::<(u64, u64)>(egui::Id::new(("hero-damage-total", slot)))
+                    .unwrap()
+            })
+        };
+        draw(0., vec![]);
+        draw(0.1, vec![]);
+        assert_eq!(total(0), (1000, 1000));
+        let at = badge(&ctx, Some("Physical"));
+        draw(0.2, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        draw(0.21, vec![press(at, false)]);
+        assert_eq!(total(0), (100, 200));
+        assert_eq!(total(5), (200, 200));
     }
 }
