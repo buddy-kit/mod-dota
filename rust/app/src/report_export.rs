@@ -14,6 +14,32 @@ pub(crate) fn export(
     comment: &str,
     include_chat: bool,
 ) -> Result<Report> {
+    export_impl(path, match_id, cursor, id, comment, include_chat, false)
+}
+
+/// Buddy friend shares contain one selected game's recording, not a diagnostic
+/// report's private AI conversation, notes, recommendations or identity data.
+pub(crate) fn export_for_share(path: &Path, match_id: i64, cursor: ReviewCursor) -> Result<Report> {
+    export_impl(
+        path,
+        match_id,
+        cursor,
+        &uuid::Uuid::new_v4().to_string(),
+        "",
+        false,
+        true,
+    )
+}
+
+fn export_impl(
+    path: &Path,
+    match_id: i64,
+    cursor: ReviewCursor,
+    id: &str,
+    comment: &str,
+    include_chat: bool,
+    share_only: bool,
+) -> Result<Report> {
     let comment = comment.trim();
     ensure!(
         comment.len() <= dk2b_report_types::MAX_COMMENT_BYTES,
@@ -59,10 +85,14 @@ pub(crate) fn export(
     let party_names: [Option<String>; 10] =
         std::array::from_fn(|i| match combat.party_slots[i].as_ref()? {
             crate::model::ArchivedParticipant::Local => Some(String::new()),
-            crate::model::ArchivedParticipant::Peer { nickname, .. } => Some(nickname.clone()),
+            crate::model::ArchivedParticipant::Peer { nickname, .. } => Some(if share_only {
+                format!("Participant {}", i + 1)
+            } else {
+                nickname.clone()
+            }),
         });
     let hero = summary.hero.clone();
-    let report = Report {
+    let mut report = Report {
         game_id: dk2b_report_types::DOTA_GAME_ID.into(),
         version: dk2b_report_types::VERSION,
         id: id.to_owned(),
@@ -79,14 +109,18 @@ pub(crate) fn export(
             requested_clock: cursor.requested_clock,
         },
         packets: packets(&db, match_id, &hero, offline.as_ref())?,
-        plans: plans(&db, match_id)?,
+        plans: if share_only {
+            Vec::new()
+        } else {
+            plans(&db, match_id)?
+        },
         teammates: teammates(&db, match_id)?,
         chat: include_chat.then(|| chat(&db, match_id)).transpose()?,
         timeline: json!({
             "offline_stats": offline.as_ref().and_then(|o|o.stats()),
             "offline_chat": if include_chat {offline.as_ref().and_then(|o|o.chat())} else {None},
             "offline_tracks":offline.as_ref().map(|o|o.tracks()),
-            "notes": crate::dev_notes::notes(&db, match_id)?,
+            "notes": if share_only {Vec::new()} else {crate::dev_notes::notes(&db, match_id)?},
             "heroes": combat.heroes,
             "party_names": party_names,
             "final_stats": combat.final_stats,
@@ -97,8 +131,95 @@ pub(crate) fn export(
         }),
     };
     db.commit()?;
+    if share_only {
+        // Scrub nested auth and routing/account identifiers, not merely the
+        // top-level token. Public game data and match-local positions remain.
+        for packet in &mut report.packets {
+            let mut data = packet.state()?;
+            scrub_share_value(&mut data);
+            packet.raw = RawValue::from_string(serde_json::to_string(&data)?)?;
+        }
+        for peer in &mut report.teammates {
+            scrub_share_value(&mut peer.state);
+            peer.nickname = peer.peer.replace("peer-", "Participant ");
+        }
+        scrub_share_value(&mut report.timeline);
+        if let Some(reference) = &mut report.reference {
+            scrub_share_value(reference);
+        }
+    }
     report.validate().map_err(anyhow::Error::msg)?;
     Ok(report)
+}
+
+fn scrub_share_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, _| {
+                let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+                !matches!(
+                    normalized.as_str(),
+                    "auth"
+                        | "token"
+                        | "password"
+                        | "apikey"
+                        | "accesstoken"
+                        | "refreshtoken"
+                        | "sessiontoken"
+                        | "authorization"
+                        | "privatekey"
+                        | "secretkey"
+                        | "secret"
+                        | "steamid"
+                        | "steamid64"
+                        | "accountid"
+                        | "endpointid"
+                        | "deviceid"
+                        | "devicename"
+                        | "accountname"
+                        | "chat"
+                        | "chatlog"
+                        | "gamechat"
+                        | "aichat"
+                        | "chatmessages"
+                )
+            });
+            // Some GSI versions use a numeric Steam64 as an object key. Keep
+            // the observed player's fields but replace the account identifier
+            // with a local, deterministic match-observation label.
+            let private_keys: Vec<_> = map
+                .keys()
+                .filter(|key| {
+                    key.len() == 17
+                        && key.starts_with("7656119")
+                        && key.bytes().all(|b| b.is_ascii_digit())
+                })
+                .cloned()
+                .collect();
+            let mut alias = 0usize;
+            for key in private_keys {
+                if let Some(value) = map.remove(&key) {
+                    loop {
+                        alias += 1;
+                        let label = format!("participant_{alias}");
+                        if !map.contains_key(&label) {
+                            map.insert(label, value);
+                            break;
+                        }
+                    }
+                }
+            }
+            for v in map.values_mut() {
+                scrub_share_value(v);
+            }
+        }
+        Value::Array(values) => {
+            for v in values {
+                scrub_share_value(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn packets(
@@ -355,6 +476,28 @@ mod tests {
                 .is_none()
         );
         assert!(export(&path, other, cursor, &report_id, "Mismatched match", true).is_err());
+        let shared = export_for_share(&path, match_id, cursor)?;
+        assert_eq!(shared.summary.dota_match_id, "42");
+        assert_eq!(shared.packets.len(), 3);
+        assert!(shared.plans.is_empty() && shared.chat.is_none());
+        assert!(
+            shared.timeline["notes"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        let encoded = serde_json::to_string(&shared)?;
+        for forbidden in [
+            "never-export-this-token",
+            "private-peer-address",
+            "private other question",
+            "Why Dragon Lance?",
+            "Teammate",
+            "steamid",
+            "private-model-path",
+        ] {
+            assert!(!encoded.contains(forbidden), "Share contains {forbidden}");
+        }
+        assert!(export_for_share(&path, other, cursor).is_err());
         Ok(())
     }
 }

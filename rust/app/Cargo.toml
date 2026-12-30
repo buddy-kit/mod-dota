@@ -1,6 +1,6 @@
 [package]
 name = "dk2b"
-version = "0.1.2"
+version = "0.2.0-rc2"
 edition = "2024"
 
 [build-dependencies]
@@ -28,6 +28,7 @@ futures-util = "0.3"
 global-hotkey = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+png = "0.18"
 iroh = "1.4.1"
 buddy-net = { path = "../../../Buddy/rust/buddy-net" }
 rusqlite = { version = "0.32", features = ["bundled", "backup", "functions"] }

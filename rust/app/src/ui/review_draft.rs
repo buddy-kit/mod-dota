@@ -27,15 +27,15 @@ impl BuddyApp {
                     let contact = contacts
                         .and_then(|p| p.contacts.iter().find(|c| c.endpoint_id == *endpoint_id));
                     let name = contact
-                        .map(|c| c.nickname.as_str())
-                        .filter(|n| !n.is_empty())
+                                .map(|c| c.nickname.as_str())
+                                .filter(|n| !n.is_empty())
                         .unwrap_or(nickname);
                     (name, contact.and_then(|c| c.avatar_hash.clone()))
                 }
                 ArchivedParticipant::Local => (
                     contacts
-                        .map(|p| p.nickname.as_str())
-                        .filter(|n| !n.is_empty())
+                                .map(|p| p.nickname.as_str())
+                                .filter(|n| !n.is_empty())
                         .unwrap_or(language.text("You")),
                     contacts.and_then(|p| p.avatar_hash.clone()),
                 ),

@@ -286,16 +286,6 @@ pub fn local_account_id() -> Option<String> {
     steam_login().map(|(_, account)| account)
 }
 
-pub fn avatar_cache_entry() -> Option<PathBuf> {
-    let (root, account) = steam_login()?;
-    let steam_id = STEAM64_BASE + account.parse::<u32>().ok()? as u64;
-    let directory = root.join("config/avatarcache");
-    ["png", "jpg", "jpeg"]
-        .into_iter()
-        .map(|extension| directory.join(format!("{steam_id}.{extension}")))
-        .find(|path| path.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

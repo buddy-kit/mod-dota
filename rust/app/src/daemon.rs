@@ -779,7 +779,6 @@ async fn socket_commands(
                     ClientCommand::SimulateOverlay{request_id,match_id,cursor}=>{
                         replay=Some(state.simulations.start(state,request_id,match_id,cursor));Ok(())
                     },
-                    ClientCommand::Party(command)=>state.party.command(command).await,
                     ClientCommand::SetLanguage(language)=>{
                         let dir = state.dir.clone();
                         let result = state.blocking(move |s| {

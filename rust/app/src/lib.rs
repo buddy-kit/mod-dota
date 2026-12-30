@@ -38,7 +38,6 @@ mod overlay_metrics;
 mod overlay_scale;
 mod overlay_tooltip;
 mod party;
-mod party_avatar;
 use buddy_net as party_transport;
 mod phosphor;
 mod platform;
@@ -50,6 +49,7 @@ mod replay;
 mod replay_chat_capture;
 mod replay_vision_actions;
 mod report_export;
+mod shared_match;
 #[path = "../../stats-rs/src/port.rs"]
 mod stats_port;
 mod store;
@@ -108,6 +108,10 @@ fn run() -> Result<()> {
     }
     if args.iter().any(|s| s == "--buddy-plugin-ui") {
         return embedded_plugin_ui(&args);
+    }
+    if args.iter().any(|s| s == "--buddy-open-share") {
+        let viewer=shared_viewer(&args)?;
+        return shared_match::launch_native(viewer);
     }
     if args.iter().any(|s| s == "--help" || s == "-h") {
         println!("{}", cli_language().text("cli.help").replace("\\n", "\n"));
@@ -179,6 +183,17 @@ fn embedded_vulkan_is_opt_in_and_never_used_for_preview() {
     assert!(!embedded_live_allowed(true, true, false, true));
 }
 
+fn shared_viewer(args: &[String]) -> Result<shared_match::Viewer> {
+    let i=args.iter().position(|s|s=="--buddy-open-share").ok_or_else(||anyhow::anyhow!("Missing shared match invocation"))?;
+    let path=args.get(i+1).ok_or_else(||anyhow::anyhow!("Missing shared match file"))?;
+    let mut viewer=shared_match::Viewer::open(std::path::Path::new(path))?;
+    if let Some(i)=args.iter().position(|s|s=="--buddy-share-at") {
+        let millis=args.get(i+1).ok_or_else(||anyhow::anyhow!("Missing share timestamp"))?.parse::<u32>()?;
+        viewer.seek_millis(millis);
+    }
+    Ok(viewer)
+}
+
 /// Experimental process-isolated egui UI. The Buddy platform owns the
 /// desktop surface; native overlays and secondary viewports remain disabled.
 /// Linux permits an independent Vulkan bridge in the online child.
@@ -187,6 +202,13 @@ fn embedded_plugin_ui(args: &[String]) -> Result<()> {
     ctx.set_fonts(plugin::font_definitions());
     plugin::Desktop::apply_theme(&ctx);
     ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("buddy-embedded-process"), true));
+    // The host passes a validated local file it downloaded after an explicit
+    // View action. This reviewer never starts the Dota recorder.
+    if args.iter().any(|arg| arg == "--buddy-open-share") {
+        let mut viewer = shared_viewer(args)?;
+        buddy_plugin_api::serve(&ctx, |ctx| viewer.draw(ctx))?;
+        return Ok(());
+    }
     let offline = args.iter().any(|s| s == "--offline");
     let preview = std::env::var("DOKA_UI_PREVIEW").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
     let advertised = std::env::var("BUDDY_DOTA_BACKGROUND_V1").is_ok_and(|v| v == "1");
@@ -249,131 +271,9 @@ pub mod plugin {
     pub use dk2b_report_wire as reports;
     use eframe::egui;
 
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub enum InviteAction {
-        None,
-        Generate,
-        Copied,
-    }
-
-    /// Shared selectable read-only invite field with separate explicit actions.
-    /// No invitation is published until the caller handles Generate.
-    pub fn invite_code_field(ui: &mut egui::Ui, code: Option<&str>, pending: bool) -> InviteAction {
-        let l = i18n::lang(ui);
-        let mut read_only = code.unwrap_or("");
-        ui.add_sized(
-            [100., 22.],
-            egui::TextEdit::singleline(&mut read_only)
-                .id_salt("readonly-invite-code")
-                .font(egui::TextStyle::Monospace)
-                .hint_text(if pending {
-                    l.text("Please wait")
-                } else {
-                    "—"
-                }),
-        )
-        .on_hover_text(l.text("Invite code is valid for 5 minutes"));
-        let copied = ui
-            .add_enabled(
-                code.is_some(),
-                egui::Button::new(glyph("copy")).min_size(egui::vec2(24., 22.)),
-            )
-            .on_hover_text(l.text("Copy my ID"));
-        if copied.clicked()
-            && let Some(code) = code
-        {
-            ui.ctx().copy_text(code.to_owned());
-            return InviteAction::Copied;
-        }
-        InviteAction::None
-    }
-
-    pub fn invite_code_control(
-        ui: &mut egui::Ui,
-        code: Option<&str>,
-        pending: bool,
-        endpoint: &str,
-    ) -> InviteAction {
-        let l = i18n::lang(ui);
-        let label = if code.is_some() {
-            glyph("arrow-clockwise")
-        } else {
-            l.text("Generate code")
-        };
-        let generate = ui
-            .add_enabled(!endpoint.is_empty() && !pending, egui::Button::new(label))
-            .on_hover_text(l.text("Invite code is valid for 5 minutes"));
-        if !endpoint.is_empty() {
-            generate.context_menu(|ui| {
-                if ui.button(l.text("Copy full ID")).clicked() {
-                    ui.ctx().copy_text(endpoint.to_owned());
-                    ui.close();
-                }
-            });
-        }
-        let action = invite_code_field(ui, code, pending);
-        if generate.clicked() {
-            InviteAction::Generate
-        } else {
-            action
-        }
-    }
-
-    /// Fixed-size actions and an expanding selectable invite field; the row
-    /// is identical before generation, while pending and after expiry.
-    pub fn compact_invite_code(
-        ui: &mut egui::Ui,
-        code: Option<&str>,
-        pending: bool,
-        endpoint: &str,
-    ) -> InviteAction {
-        use buddy_widgets::settings::{ACTION, ROW, icon_action};
-        let l = i18n::lang(ui);
-        let gap = ui.spacing().item_spacing.x;
-        let mut read_only = code.unwrap_or("");
-        ui.add_sized(
-            [(ui.available_width() - 2. * (ACTION + gap)).max(24.), ROW],
-            egui::TextEdit::singleline(&mut read_only)
-                .id_salt("compact-invite-code")
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Monospace)
-                .hint_text(if pending {
-                    l.text("Please wait")
-                } else {
-                    "ABCD-EFGH"
-                }),
-        )
-        .on_hover_text(l.text("Invite code is valid for 5 minutes"));
-        let generate = icon_action(
-            ui,
-            glyph("arrow-clockwise"),
-            l.text("Generate invite code"),
-            !endpoint.is_empty() && !pending,
-        );
-        if !endpoint.is_empty() {
-            generate.context_menu(|ui| {
-                if ui.button(l.text("Copy full ID")).clicked() {
-                    ui.ctx().copy_text(endpoint.to_owned());
-                    ui.close();
-                }
-            });
-        }
-        let copy = icon_action(
-            ui,
-            glyph("copy"),
-            l.text("Copy invite code"),
-            code.is_some(),
-        );
-        if generate.clicked() {
-            InviteAction::Generate
-        } else if copy.clicked()
-            && let Some(code) = code
-        {
-            ui.ctx().copy_text(code.to_owned());
-            InviteAction::Copied
-        } else {
-            InviteAction::None
-        }
+    pub(crate) fn embedded(ctx: &egui::Context) -> bool {
+        ctx.data(|d| d.get_temp::<bool>(egui::Id::new("buddy-embedded-process")))
+            .unwrap_or(false)
     }
 
     pub fn wake() {

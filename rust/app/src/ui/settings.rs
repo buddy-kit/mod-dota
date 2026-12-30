@@ -3,7 +3,7 @@ mod report_probe;
 pub(crate) mod general;
 
 use super::{AiConfig, BuddyApp, ClientCommand, GREEN, MUTED, desktop, diagnostic, lang};
-use crate::{model::PartyCommand, phosphor::glyph};
+use crate::phosphor::glyph;
 use eframe::egui::{self, Align, Button, Layout, RichText, TextEdit, Ui, vec2};
 
 #[derive(Default)]
@@ -11,7 +11,6 @@ pub(super) struct State {
     saved_ai: AiConfig,
     saving_ai: Option<AiConfig>,
     models: discovery::Discovery,
-    pending_name: Option<String>,
     pending_recording: Option<bool>,
     report_endpoint: Option<String>,
     report_probe: report_probe::Probe,
@@ -51,16 +50,9 @@ impl State {
         }
         if snapshot.error.is_some() {
             self.pending_endpoint = None;
-            self.pending_name = None;
         }
     }
-    pub(super) fn name_saved(&mut self, name: &str) -> bool {
-        if self.pending_name.as_deref() == Some(name) {
-            self.pending_name = None;
-            return true;
-        }
-        false
-    }
+
 }
 
 fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
@@ -124,50 +116,15 @@ impl BuddyApp {
                     self.assistant_settings(ui);
                     self.interface_settings(ui);
                     self.match_settings(ui);
-                    self.party_settings_card(ui);
                 } else {
                     ui.columns_const(|[left, right]| {
                         self.assistant_settings(left);
-                        left.add_space(3.);
-                        self.party_settings_card(left);
                         self.interface_settings(right);
                         right.add_space(3.);
                         self.match_settings(right);
                     });
                 }
             });
-    }
-
-    pub fn party_settings_card(&mut self, ui: &mut Ui) {
-        let l = lang(ui);
-        card(ui, |ui| {
-            heading(ui, "users", l.text("Network profile"), None);
-            self.party_settings_body(ui);
-        });
-    }
-
-    pub fn party_settings_body(&mut self, ui: &mut Ui) {
-        let l = lang(ui);
-        if let Some(snapshot) = &self.snapshot {
-            if let Some(command) = self.party_ui.settings(
-                ui,
-                &snapshot.party,
-                &mut self.icons,
-                self.settings_ui.pending_name.is_some(),
-                &mut self.toasts,
-            ) {
-                match self.tx.send(ClientCommand::Party(command.clone())) {
-                    Ok(()) => {
-                        if let PartyCommand::SetNickname(name) = command {
-                            self.settings_ui.pending_name = Some(name);
-                        }
-                    }
-                    Err(_) => self.toasts.error("Daemon connection worker stopped".into()),
-                }
-            }
-        } else {
-            ui.weak(l.text("Connecting…"));
-        }
     }
 
     fn assistant_settings(&mut self, ui: &mut Ui) {
@@ -348,13 +305,17 @@ impl BuddyApp {
     fn shortcut_settings(&mut self, ui: &mut Ui) {
         let l = lang(ui);
         ui.separator();
-        ui.label(l.text("Overlay shortcuts"));
+        egui::CollapsingHeader::new(l.text("Overlay shortcuts")).default_open(false).show(ui, |ui| self.shortcut_fields(ui));
+    }
+
+    fn shortcut_fields(&mut self, ui: &mut Ui) {
+        let l = lang(ui);
         let draft = self.settings_ui.hotkey_draft.get_or_insert_with(|| self.prefs.hotkeys.clone());
         egui::Grid::new("dota-overlay-hotkeys").show(ui, |ui| {
-            ui.label(l.text("Show overlay"));
+            ui.label(l.text("Show overlay shortcut"));
             ui.add(TextEdit::singleline(&mut draft.overlay).desired_width(140.));
             ui.end_row();
-            ui.label(l.text("Use mouse in overlay"));
+            ui.label(l.text("Mouse interaction shortcut"));
             ui.add(TextEdit::singleline(&mut draft.mouse).desired_width(140.));
             ui.end_row();
         });

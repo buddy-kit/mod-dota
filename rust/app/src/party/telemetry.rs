@@ -1,4 +1,4 @@
-//! Party membership negotiates a short-lived match scope. Only the compact local
+//! Buddy-authorized game routes negotiate a short-lived match scope. Only the compact local
 //! player frame is published. A slow peer coalesces independently to the newest
 //! observation; each delta is made against that peer's acknowledged baseline.
 use super::{Answer, Book, Call, Transport};
@@ -15,10 +15,9 @@ const PEER_TTL: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(6);
 fn authorized_group(book: &Book, own_game: Option<&str>, peer: &str, group: &str) -> bool {
     book.has_contact(peer)
-        && (book.member_group(peer) == Some(group)
-            || group
-                .strip_prefix("match:")
-                .is_some_and(|game| Some(game) == own_game))
+        && group
+            .strip_prefix("match:")
+            .is_some_and(|game| Some(game) == own_game)
 }
 
 #[derive(Clone, Debug)]
@@ -98,17 +97,29 @@ impl Scope {
     // Older recorders validate all incoming keys against their local projection.
     // Keep their acknowledged delta baseline in the format they actually received.
     fn outbound(&self, frame: &Arc<TeamFrame>) -> Arc<TeamFrame> {
-        if self.cooldown_lengths && self.teleport_cooldown_length && self.player_slots && self.draft_edits && self.buyback_life {
+        if self.cooldown_lengths
+            && self.teleport_cooldown_length
+            && self.player_slots
+            && self.draft_edits
+            && self.buyback_life
+        {
             return frame.clone();
         }
         let mut legacy = frame.as_ref().clone();
-        if !self.buyback_life && let Some(hero) = legacy.state["hero"].as_object_mut() {
+        if !self.buyback_life
+            && let Some(hero) = legacy.state["hero"].as_object_mut()
+        {
             hero.remove(crate::readiness::death::BUYBACK_LIFE);
         }
-        if !self.draft_edits && let Some(state) = legacy.state.as_object_mut() {
+        if !self.draft_edits
+            && let Some(state) = legacy.state.as_object_mut()
+        {
             state.remove(crate::draft::EDITS);
             state.remove("drafting");
-            if let Some(player) = state.get_mut("player").and_then(serde_json::Value::as_object_mut) {
+            if let Some(player) = state
+                .get_mut("player")
+                .and_then(serde_json::Value::as_object_mut)
+            {
                 player.remove("team_slot");
             }
         }
@@ -166,6 +177,7 @@ struct Peer {
     group: String,
     scope: Scope,
     nickname: String,
+    identity: String,
     // Remember the watermark even when a drop/timeout clears the merge baseline.
     seen_seq: u64,
     received: Option<(u64, TeamFrame, Instant)>,
@@ -174,10 +186,10 @@ struct Peer {
     retry: Option<Instant>,
 }
 impl Peer {
-    fn invalidate(&mut self, id: &str, events: &mut VecDeque<TeamEvent>) {
+    fn invalidate(&mut self, _id: &str, events: &mut VecDeque<TeamEvent>) {
         if self.received.take().is_some() {
             events.push_back(TeamEvent {
-                peer: id.into(),
+                peer: self.identity.clone(),
                 nickname: self.nickname.clone(),
                 state: None,
             });
@@ -313,10 +325,6 @@ impl TeamSync {
         });
         self.links.clone_from(current);
     }
-    pub fn negotiate(&mut self, book: &Book, id: &str, scope: Option<Scope>) {
-        let group = book.member_group(id);
-        self.negotiate_group(book, id, scope, group);
-    }
     pub fn negotiate_contact(&mut self, book: &Book, id: &str, scope: Option<Scope>) {
         let group = book
             .has_contact(id)
@@ -332,21 +340,22 @@ impl TeamSync {
         scope: Option<Scope>,
         group: Option<&str>,
     ) {
-        if self
-            .peers
-            .get(id)
-            .is_some_and(|p| Some(&p.scope) != scope.as_ref() || Some(p.group.as_str()) != group)
-            && let Some(mut old) = self.peers.remove(id)
+        if self.peers.get(id).is_some_and(|p| {
+            Some(&p.scope) != scope.as_ref()
+                || Some(p.group.as_str()) != group
+                || Some(p.identity.as_str()) != book.host_id(id)
+        }) && let Some(mut old) = self.peers.remove(id)
         {
             old.invalidate(id, &mut self.pending);
         }
-        if let (Some(scope), Some(group)) = (scope, group) {
+        if let (Some(scope), Some(group), Some(identity)) = (scope, group, book.host_id(id)) {
             self.peers
                 .entry(id.into())
                 .or_insert_with(|| Peer {
                     group: group.into(),
                     scope,
                     nickname: String::new(),
+                    identity: identity.into(),
                     seen_seq: 0,
                     received: None,
                     sent: None,
@@ -370,6 +379,7 @@ impl TeamSync {
                 &id,
                 &update.group,
             )
+            || Some(peer.identity.as_str()) != book.host_id(&id)
             || peer.group != update.group
             || peer.scope.epoch != update.sender
             || update.seq == 0
@@ -400,7 +410,7 @@ impl TeamSync {
             return Receipt::Unavailable;
         }
         self.pending.push_back(TeamEvent {
-            peer: id,
+            peer: peer.identity.clone(),
             nickname: peer.nickname.clone(),
             state: Some(frame.clone()),
         });
@@ -411,7 +421,9 @@ impl TeamSync {
     pub fn pump(&mut self, book: &Book, transport: &Transport) {
         let own_game = self.own_scope.as_ref().map(|s| s.game.clone());
         self.peers.retain(|id, peer| {
-            if authorized_group(book, own_game.as_deref(), id, &peer.group) {
+            if authorized_group(book, own_game.as_deref(), id, &peer.group)
+                && Some(peer.identity.as_str()) == book.host_id(id)
+            {
                 return true;
             }
             peer.invalidate(id, &mut self.pending);
@@ -458,7 +470,8 @@ impl TeamSync {
             peer.pending = Some(token);
             let (transport, peer) = (transport.clone(), id.clone());
             self.calls.spawn(async move {
-                let send = crate::party_transport::request_json::<_, Answer>(&transport, &peer, &call);
+                let send =
+                    crate::party_transport::request_json::<_, Answer>(&transport, &peer, &call);
                 let reply = match send.await {
                     Ok(Answer::Team(r)) => Some(r),
                     _ => None,
@@ -496,7 +509,6 @@ impl TeamSync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PartyCommand, now_ms};
     use serde_json::json;
 
     fn frame(player: &str) -> TeamFrame {
@@ -517,8 +529,17 @@ mod tests {
         wire.as_object_mut().unwrap().remove("player_slots");
         wire.as_object_mut().unwrap().remove("draft_edits");
         let legacy: Scope = serde_json::from_value(wire).unwrap();
-        assert!(legacy.outbound(&source).state.get(crate::draft::EDITS).is_none());
-        assert_eq!(modern.outbound(&source).state[crate::draft::EDITS]["2"][2], "axe");
+        assert!(
+            legacy
+                .outbound(&source)
+                .state
+                .get(crate::draft::EDITS)
+                .is_none()
+        );
+        assert_eq!(
+            modern.outbound(&source).state[crate::draft::EDITS]["2"][2],
+            "axe"
+        );
         assert!(
             legacy.outbound(&source).state["player"]
                 .get("player_slot")
@@ -593,15 +614,8 @@ mod tests {
             iroh::SecretKey::generate().public().to_string(),
             iroh::SecretKey::generate().public().to_string(),
         );
-        let (mut a, mut b) = (
-            Book::new(a_id.clone(), "A".into()),
-            Book::new(b_id.clone(), "B".into()),
-        );
-        let now = now_ms();
-        a.command(PartyCommand::Invite(b_id.clone()), now).unwrap();
-        b.receive(&a_id, a.frame(&b_id, now), now).unwrap();
-        b.command(PartyCommand::Accept(a_id), now).unwrap();
-        a.receive(&b_id, b.frame(&a.id, now), now).unwrap();
+        let mut a = Book::new(a_id);
+        a.approve_fixture(b_id.clone(), "host-B".into(), "B".into());
         let local = frame("20");
         let remote = frame("30");
         let (source, watch) = watch::channel(Observation::new(Some(local), Duration::ZERO));
@@ -610,9 +624,10 @@ mod tests {
         let remote_scope = Scope::for_player(&remote);
         let recipient = sync.scope().unwrap().epoch;
         let sender = remote_scope.epoch;
-        sync.negotiate(&a, &b_id, Some(remote_scope));
+        sync.negotiate_contact(&a, &b_id, Some(remote_scope));
+        let group = format!("match:{}", sync.match_id().unwrap());
         let packet = |seq, body| Update {
-            group: a.member_group(&b_id).unwrap().into(),
+            group: group.clone(),
             sender,
             recipient,
             seq,
@@ -632,7 +647,9 @@ mod tests {
             sync.receive(&a, b_id.clone(), packet(3, full())),
             Receipt::Applied
         ));
-        assert!(sync.pending.pop_front().unwrap().state.is_some());
+        let event = sync.pending.pop_front().unwrap();
+        assert_eq!(event.peer, "host-B");
+        assert!(event.state.is_some());
         assert!(matches!(
             sync.receive(&a, b_id.clone(), packet(3, full())),
             Receipt::Applied
@@ -652,6 +669,12 @@ mod tests {
             Receipt::Applied
         ));
         assert!(sync.pending.is_empty());
+        a.friends.clear();
+        assert!(matches!(
+            sync.receive(&a, b_id.clone(), packet(4, full())),
+            Receipt::Unavailable
+        ));
+        a.approve_fixture(b_id.clone(), "host-B".into(), "B".into());
         let expired = Observation(
             Some((Arc::new(frame("20")), Instant::now() - SOURCE_TTL)),
             None,
