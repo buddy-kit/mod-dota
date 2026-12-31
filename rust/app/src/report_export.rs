@@ -29,15 +29,16 @@ pub(crate) fn export_cancellable(
 /// report's private AI conversation, notes, recommendations or identity data.
 #[cfg(test)]
 pub(crate) fn export_for_share(path: &Path, match_id: i64, cursor: ReviewCursor) -> Result<Report> {
-    Ok(export_for_share_with_preview(path, match_id, cursor)?.0)
+    Ok(export_for_share_with_preview(path, match_id, cursor, None)?.0)
 }
 
 /// The exact same frozen WAL view supplies both the full sanitized report and
 /// the lightweight preview, avoiding another parse of every enriched packet.
 pub(crate) fn export_for_share_with_preview(
     path: &Path, match_id: i64, cursor: ReviewCursor,
+    progress: Option<(&std::sync::atomic::AtomicU8, usize)>,
 ) -> Result<(Report, Vec<buddy_plugin_api::share::Series>, Option<crate::shared_match::PreviewInventory>, u64)> {
-    let mut metrics = ShareMetrics::default();
+    let mut metrics = ShareMetrics { progress, ..Default::default() };
     let report = export_impl(path, match_id, cursor,
         &uuid::Uuid::new_v4().to_string(), "", false, true, Some(&mut metrics), &|| Ok(()))?;
     let (series, inventory) = metrics.preview.finish_with_inventory();
@@ -45,7 +46,8 @@ pub(crate) fn export_for_share_with_preview(
 }
 
 #[derive(Default)]
-struct ShareMetrics {
+struct ShareMetrics<'a> {
+    progress: Option<(&'a std::sync::atomic::AtomicU8, usize)>,
     preview: crate::shared_match::PreviewSeries,
     source_bytes: u64,
 }
@@ -58,7 +60,7 @@ fn export_impl(
     comment: &str,
     include_chat: bool,
     share_only: bool,
-    mut metrics: Option<&mut ShareMetrics>,
+    mut metrics: Option<&mut ShareMetrics<'_>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Report> {
     check()?;
@@ -102,7 +104,9 @@ fn export_impl(
         metrics.source_bytes = crate::store::blocks::recording_bytes(&db, match_id)?;
     }
     let mut combat = crate::kill_events::history(&db, match_id)?;
+    if let Some((p, _)) = metrics.as_ref().and_then(|m| m.progress) { p.fetch_max(4, std::sync::atomic::Ordering::Relaxed); }
     let offline = crate::store::offline_replay::ExportReplay::load(&db, match_id)?;
+    if let Some((p, _)) = metrics.as_ref().and_then(|m| m.progress) { p.fetch_max(9, std::sync::atomic::Ordering::Relaxed); }
     check()?;
     if let Some(replay) = offline.as_ref() {
         replay.combat(&mut combat);
@@ -134,7 +138,7 @@ fn export_impl(
             packet_id: cursor.packet_id,
             requested_clock: cursor.requested_clock,
         },
-        packets: packets(&db, match_id, &hero, offline.as_ref(), share_only, metrics.map(|m| &mut m.preview), check)?,
+        packets: packets(&db, match_id, &hero, offline.as_ref(), share_only, metrics, check)?,
         plans: if share_only {
             Vec::new()
         } else {
@@ -244,17 +248,59 @@ fn scrub_share_value(value: &mut Value) {
     }
 }
 
+struct PacketInput {
+    id: i64,
+    session_id: i64,
+    received_ms: i64,
+    clock: Option<f64>,
+    raw: String,
+}
+
+fn share_packet(input: PacketInput, offline: Option<&crate::store::offline_replay::ExportReplay>, hero: &str)
+    -> Result<(Packet, Value)> {
+    let mut data = serde_json::from_str::<Value>(&input.raw)?;
+    if let Some(replay) = offline { replay.enrich(&mut data, input.clock, hero); }
+    scrub_share_value(&mut data);
+    // Only the two small fields needed for the preview cross the worker boundary.
+    let preview = serde_json::json!({"player": &data["player"], "items": &data["items"]});
+    let raw = serde_json::value::to_raw_value(&data)?;
+    Ok((Packet { id: input.id, session_id: input.session_id, received_ms: input.received_ms,
+        clock: input.clock, raw }, preview))
+}
+
+fn process_share_batch(batch: Vec<PacketInput>, offline: Option<&crate::store::offline_replay::ExportReplay>,
+    hero: &str, workers: usize) -> Result<Vec<(Packet, Value)>> {
+    if batch.len() < 32 || workers <= 1 {
+        return batch.into_iter().map(|p| share_packet(p, offline, hero)).collect();
+    }
+    let chunk_size = batch.len().div_ceil(workers);
+    let mut input = batch.into_iter();
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        loop {
+            let chunk: Vec<_> = input.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() { break; }
+            jobs.push(scope.spawn(move || chunk.into_iter()
+                .map(|p| share_packet(p, offline, hero)).collect::<Result<Vec<_>>>()));
+        }
+        let mut out = Vec::new();
+        // Preserve the original packet ordering and preview observation order.
+        for job in jobs {
+            out.extend(job.join().map_err(|_| anyhow::anyhow!("Share worker stopped"))??);
+        }
+        Ok(out)
+    })
+}
+
 fn packets(
     db: &Connection,
     id: i64,
     hero: &str,
     offline: Option<&crate::store::offline_replay::ExportReplay>,
     share_only: bool,
-    mut preview: Option<&mut crate::shared_match::PreviewSeries>,
+    mut metrics: Option<&mut ShareMetrics<'_>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<Packet>> {
-    // The full recursive scrub removes all auth keys after enrichment. Avoid
-    // SQLite's separate JSON parse on the share path (diagnostics unchanged).
     let query = if share_only {
         "SELECT id,session_id,received_at,game_clock,raw_json FROM gsi_packets_read WHERE match_id=?1 ORDER BY id"
     } else {
@@ -265,36 +311,50 @@ fn packets(
     let mut q = db.prepare(query)?;
     let mut rows = q.query([id])?;
     let mut packets = Vec::new();
+    if share_only {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 6);
+        loop {
+            check()?;
+            let mut batch = Vec::with_capacity(192);
+            let mut bytes = 0usize;
+            while batch.len() < 192 && bytes < 16 * 1024 * 1024 {
+                let Some(row) = rows.next()? else { break; };
+                let input = PacketInput { id: row.get(0)?, session_id: row.get(1)?,
+                    received_ms: row.get(2)?, clock: row.get(3)?, raw: row.get(4)? };
+                bytes = bytes.saturating_add(input.raw.len());
+                batch.push(input);
+            }
+            if batch.is_empty() { break; }
+            for (packet, preview) in process_share_batch(batch, offline, hero, workers)? {
+                if let Some(m) = metrics.as_deref_mut() { m.preview.observe(packet.clock, &preview); }
+                packets.push(packet);
+            }
+            if let Some((p, total)) = metrics.as_ref().and_then(|m| m.progress) {
+                let pct = (packets.len().saturating_mul(53) / total.max(1)).min(53) as u8;
+                p.fetch_max(9 + pct, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if let Some((p, _)) = metrics.as_ref().and_then(|m| m.progress) {
+            p.fetch_max(63, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Ok(packets);
+    }
     while let Some(row) = rows.next()? {
         check()?;
         let clock = row.get(3)?;
         let mut raw: String = row.get(4)?;
-        if offline.is_some() || share_only {
+        if let Some(replay) = offline {
             let mut data = serde_json::from_str(&raw)?;
-            if let Some(replay) = offline {
-                replay.enrich(&mut data, clock, hero);
-            }
-            if share_only {
-                // The exact same recursive scrub and pseudonymization as before,
-                // after enrichment, before preview extraction or serialization.
-                scrub_share_value(&mut data);
-            }
-            if let Some(preview) = preview.as_deref_mut() {
-                preview.observe(clock, &data);
-            }
+            replay.enrich(&mut data, clock, hero);
             raw = serde_json::to_string(&data)?;
         }
         packets.push(Packet {
-            id: row.get(0)?,
-            session_id: row.get(1)?,
-            received_ms: row.get(2)?,
-            clock,
-            raw: RawValue::from_string(raw)?,
+            id: row.get(0)?, session_id: row.get(1)?, received_ms: row.get(2)?,
+            clock, raw: RawValue::from_string(raw)?,
         });
     }
     Ok(packets)
 }
-
 fn sessions(db: &Connection, id: i64) -> Result<Vec<Value>> {
     let mut q = db.prepare("SELECT id,started_at,ended_at,close_reason FROM capture_sessions WHERE match_id=?1 ORDER BY id")?;
     Ok(q.query_map([id], |r| {
@@ -419,6 +479,26 @@ mod tests {
             "player":{"steamid":"100","team_name":"radiant","gold":gold}})
     }
 
+    #[test]
+    fn parallel_share_packets_equal_serial_and_preserve_order() -> Result<()> {
+        let make = || (1..=192).map(|id| PacketInput {
+            id, session_id: 1, received_ms: id * 250, clock: Some(id as f64 / 4.),
+            raw: serde_json::json!({"auth":{"token":"secret"},
+                "player":{"steamid":"private-id","gpm":350+id},
+                "hero":{"name":"sniper"},"items":{"slot0":{"name":"item_boots"}}}).to_string(),
+        }).collect::<Vec<_>>();
+        let single = process_share_batch(make(), None, "sniper", 1)?;
+        let parallel = process_share_batch(make(), None, "sniper", 6)?;
+        assert_eq!(single.len(), parallel.len());
+        for ((a, ap), (b, bp)) in single.iter().zip(&parallel) {
+            assert_eq!(a.id,b.id);
+            assert_eq!(a.raw.get(),b.raw.get());
+            assert_eq!(ap,bp);
+            assert!(!b.raw.get().contains("secret"));
+            assert!(!b.raw.get().contains("private-id"));
+        }
+        Ok(())
+    }
     #[test]
     fn freezes_exact_packet_with_future_history_and_only_consented_match_chat() -> Result<()> {
         let dir = tempfile::tempdir()?;

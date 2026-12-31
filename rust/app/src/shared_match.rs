@@ -410,27 +410,204 @@ fn draft_with_preview(report: &Report, path: PathBuf, icons: &[PathBuf], series:
 }
 
 // Match-share preparation uses the same v1 gzip/JSON archive and integrity
-// checks as before. Balanced compression is faster for repetitive frames;
+// checks as before. Fast compression is faster for repetitive frames;
 // if that crosses the existing 96 MiB limit, try the old best-level writer.
+#[cfg(test)]
 fn encode_share(report: &Report) -> Result<Vec<u8>> {
+    encode_share_with_progress(report, None)
+}
+
+struct ProgressWriter<'a, W> {
+    inner: W,
+    done: u64,
+    expected: u64,
+    progress: Option<&'a AtomicU8>,
+}
+impl<W: Write> Write for ProgressWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.done = self.done.saturating_add(n as u64);
+        if let Some(p) = self.progress {
+            let step = (self.done.saturating_mul(28) / self.expected.max(1)).min(28) as u8;
+            p.fetch_max(65 + step, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+// Independent raw deflate blocks end with Z_SYNC_FLUSH (byte aligned, nonfinal).
+// The concatenated blocks plus a single final block form ONE standard gzip
+// member; old GzDecoder readers still decode the complete archive.
+fn deflate_chunk(bytes: &[u8], level: flate2::Compression) -> std::io::Result<Vec<u8>> {
+    use flate2::{Compress, FlushCompress};
+    let mut c = Compress::new(level, false);
+    let mut out = Vec::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let start = c.total_in() as usize;
+        let before = c.total_out();
+        c.compress(&bytes[start..], &mut buffer, FlushCompress::Sync)
+            .map_err(std::io::Error::other)?;
+        let n = (c.total_out() - before) as usize;
+        out.extend_from_slice(&buffer[..n]);
+        // A non-full output buffer means the sync flush is complete.
+        if c.total_in() as usize == bytes.len() && n < buffer.len() { break; }
+        if n == 0 && c.total_in() as usize == start {
+            return Err(std::io::Error::other("Deflate made no progress"));
+        }
+    }
+    Ok(out)
+}
+
+struct ParallelGzip {
+    level: flate2::Compression,
+    current: Vec<u8>,
+    chunks: Vec<Vec<u8>>,
+    workers: usize,
+    output: Vec<u8>,
+    crc: flate2::Crc,
+    too_large: bool,
+}
+impl ParallelGzip {
+    const CHUNK: usize = 2 * 1024 * 1024;
+    fn new(level: flate2::Compression, workers: usize) -> Self {
+        Self {
+            level, current: Vec::with_capacity(Self::CHUNK), chunks: Vec::new(),
+            workers: workers.clamp(1, 6), output: vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255],
+            crc: flate2::Crc::new(), too_large: false,
+        }
+    }
+    fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if self.output.len().saturating_add(data.len()).saturating_add(10) > dk2b_report_wire::MAX_COMPRESSED {
+            self.too_large = true;
+            return Err(std::io::Error::other("Compressed recording exceeds size limit"));
+        }
+        self.output.extend_from_slice(data);
+        Ok(())
+    }
+    fn batch(&mut self) -> std::io::Result<()> {
+        let chunks = std::mem::take(&mut self.chunks);
+        let level = self.level;
+        let blocks = std::thread::scope(|scope| {
+            let jobs: Vec<_> = chunks.into_iter().map(|chunk| scope.spawn(move || deflate_chunk(&chunk, level))).collect();
+            jobs.into_iter().map(|job| job.join().map_err(|_| std::io::Error::other("Deflate worker stopped"))?)
+                .collect::<std::io::Result<Vec<_>>>()
+        })?;
+        for block in blocks { self.append(&block)?; }
+        Ok(())
+    }
+    fn finish(mut self) -> std::io::Result<Vec<u8>> {
+        if !self.current.is_empty() { self.chunks.push(std::mem::take(&mut self.current)); }
+        self.batch()?;
+        // Last empty fixed-Huffman deflate block (BFINAL=1). All preceding
+        // chunks were flushed to a byte boundary without an end-of-stream.
+        self.output.extend_from_slice(&[0x03, 0x00]);
+        self.output.extend_from_slice(&self.crc.sum().to_le_bytes());
+        self.output.extend_from_slice(&self.crc.amount().to_le_bytes());
+        Ok(self.output)
+    }
+}
+impl Write for ParallelGzip {
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let total = bytes.len();
+        self.crc.update(bytes);
+        while !bytes.is_empty() {
+            let n = (Self::CHUNK - self.current.len()).min(bytes.len());
+            self.current.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            if self.current.len() == Self::CHUNK {
+                self.chunks.push(std::mem::replace(&mut self.current, Vec::with_capacity(Self::CHUNK)));
+                if self.chunks.len() >= self.workers { self.batch()?; }
+            }
+        }
+        Ok(total)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+fn encode_share_with_progress(report: &Report, progress: Option<&AtomicU8>) -> Result<Vec<u8>> {
     report.validate().map_err(anyhow::Error::msg)?;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    serde_json::to_writer(&mut encoder, report)?;
-    let bytes = encoder.finish()?;
-    if bytes.len() <= dk2b_report_wire::MAX_COMPRESSED {
-        Ok(bytes)
-    } else {
-        dk2b_report_wire::encode(report)
+    let expected = report.packets.iter().map(|p| p.raw.get().len() as u64 + 128).sum::<u64>();
+    // Keep fast compression when it fits; balanced compression before the
+    // expensive maximum-level fallback avoids a second costly best-level run.
+    for level in [flate2::Compression::fast(), flate2::Compression::default(), flate2::Compression::best()] {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 6);
+        let encoder = ParallelGzip::new(level, workers);
+        let mut writer = ProgressWriter { inner: encoder, done: 0, expected, progress };
+        let encoded = serde_json::to_writer(&mut writer, report);
+        if writer.inner.too_large { continue; }
+        encoded?;
+        let bytes = match writer.inner.finish() {
+            Ok(bytes) => bytes,
+            Err(e) if e.to_string() == "Compressed recording exceeds size limit" => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if bytes.len() <= dk2b_report_wire::MAX_COMPRESSED {
+            if let Some(p) = progress { p.fetch_max(94, Ordering::Relaxed); }
+            return Ok(bytes);
+        }
+    }
+    anyhow::bail!("Compressed recording exceeds size limit")
+}
+#[derive(Clone, Debug, PartialEq)]
+struct ShareKey {
+    db: PathBuf,
+    id: i64,
+    first_seen: i64,
+    last_seen: i64,
+    packets: i64,
+    result: String,
+    replay: crate::model::OfflineReplayStatus,
+    source_bytes: Option<u64>,
+    cursor: crate::model::ReviewCursor,
+}
+impl ShareKey {
+    fn new(db: PathBuf, detail: &crate::model::MatchDetail) -> Self {
+        Self {
+            db, id: detail.summary.id, first_seen: detail.summary.first_seen,
+            last_seen: detail.summary.last_seen, packets: detail.summary.packets,
+            result: detail.summary.result.clone(), replay: detail.summary.offline_replay,
+            source_bytes: detail.snapshot_bytes,
+            cursor: crate::model::ReviewCursor {
+                packet_id: detail.packet_id, requested_clock: detail.requested_clock,
+            },
+        }
     }
 }
 
-fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor, stage: &AtomicU8) -> Result<()> {
+#[derive(Clone)]
+struct PreparedShare {
+    key: ShareKey,
+    draft: Draft,
+    inventory: Option<share::InventoryTimeline>,
+    bytes: u64,
+    modified: std::time::SystemTime,
+}
+impl PreparedShare {
+    fn usable(&self, key: &ShareKey) -> bool {
+        &self.key == key && self.draft.path.symlink_metadata().is_ok_and(|meta|
+            meta.is_file() && !meta.file_type().is_symlink()
+                && meta.len() == self.bytes && meta.modified().ok() == Some(self.modified))
+    }
+    fn offer(&self) -> Result<()> {
+        // The host consumes the offer marker, not the immutable export.
+        // Every click still opens a fresh recipient picker; no automatic send.
+        share::CardView {
+            lead: Some("Hero"), slots: Some(6), ..Default::default()
+        }.offer_with_inventory(self.draft.clone(), self.inventory.clone())?;
+        Ok(())
+    }
+}
+
+fn export(key: ShareKey, stage: &AtomicU8) -> Result<PreparedShare> {
+    let db = &key.db;
+    let match_id = key.id;
+    let cursor = key.cursor;
     stage.store(1,Ordering::Relaxed);
-    let (report, series, inventory, source_bytes) = crate::report_export::export_for_share_with_preview(db, match_id, cursor)?;
+    let (report, series, inventory, source_bytes) = crate::report_export::export_for_share_with_preview(db, match_id, cursor, Some((stage, key.packets.max(1) as usize)))?;
     bounded(&report)?;
-    stage.store(2,Ordering::Relaxed);
-    let bytes = encode_share(&report)?;
-    stage.store(3,Ordering::Relaxed);
+    stage.fetch_max(65,Ordering::Relaxed);
+    let bytes = encode_share_with_progress(&report, Some(stage))?;
+    stage.fetch_max(94,Ordering::Relaxed);
     let path = share::new_export("dotamatch")?;
     let icons = db
         .parent()
@@ -444,9 +621,9 @@ fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor, stage: &
     }
     let draft = draft_with_preview(&report, path.clone(), &roots, series, Some(source_bytes))?;
     let inventory = inventory.and_then(|timeline|timeline.with_art(&roots));
-    stage.store(4,Ordering::Relaxed);
+    stage.fetch_max(98,Ordering::Relaxed);
     let mut created = false;
-    let written = (|| -> Result<()> {
+    let written = (|| -> Result<PreparedShare> {
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -454,13 +631,14 @@ fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor, stage: &
         created = true;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        let modified = file.metadata()?.modified()?;
         drop(file);
-        share::CardView {
-            lead: Some("Hero"),
-            slots: Some(6),
-            ..Default::default()
-        }.offer_with_inventory(draft, inventory)?;
-        Ok(())
+        let prepared = PreparedShare {
+            key: key.clone(), draft, inventory,
+            bytes: bytes.len() as u64, modified,
+        };
+        prepared.offer()?;
+        Ok(prepared)
     })();
     if created && written.is_err() {
         let _ = std::fs::remove_file(&path);
@@ -473,23 +651,26 @@ fn export(db: &Path, match_id: i64, cursor: crate::model::ReviewCursor, stage: &
 
 #[derive(Default)]
 pub(crate) struct ExportState {
-    pending: Option<mpsc::Receiver<Result<()>>>,
+    pending: Option<mpsc::Receiver<Result<PreparedShare>>>,
     stage: Arc<AtomicU8>,
+    recent: Vec<PreparedShare>,
 }
 impl ExportState {
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
     }
-    pub(crate) fn stage_label(&self) -> &'static str {
-        match self.stage.load(Ordering::Relaxed) {
-            1 => "Reading recording…", 2 => "Compressing match…", 3 => "Creating preview…", 4 => "Saving share…", _ => "Preparing…",
-        }
+    pub(crate) fn progress(&self) -> f32 {
+        f32::from(self.stage.load(Ordering::Relaxed)) / 100.0
     }
     pub(crate) fn poll(&mut self) -> Option<Result<()>> {
         match self.pending.as_ref()?.try_recv() {
             Ok(result) => {
                 self.pending = None;
-                Some(result)
+                Some(result.map(|prepared| {
+                    self.recent.retain(|entry| entry.key != prepared.key);
+                    self.recent.push(prepared);
+                    if self.recent.len() > 8 { self.recent.remove(0); }
+                }))
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
@@ -502,24 +683,34 @@ impl ExportState {
         &mut self,
         ctx: &egui::Context,
         db: PathBuf,
-        id: i64,
-        cursor: crate::model::ReviewCursor,
+        detail: &crate::model::MatchDetail,
     ) {
         if self.pending.is_some() {
             return;
         }
+        let key = ShareKey::new(db, detail);
+        let cached = self.recent.iter().rev().find(|entry| entry.usable(&key)).cloned();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        self.stage.store(1,Ordering::Relaxed);
-        let stage=self.stage.clone();
+        self.stage.store(if cached.is_some() {98} else {1}, Ordering::Relaxed);
+        let stage = self.stage.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(export(&db, id, cursor, &stage));
+            // If the cached export disappeared since validation, regenerate it.
+            let result = if let Some(prepared) = cached {
+                match prepared.offer() {
+                    Ok(()) => Ok(prepared),
+                    Err(_) => export(key, &stage),
+                }
+            } else {
+                export(key, &stage)
+            };
+            if result.is_ok() { stage.store(100, Ordering::Relaxed); }
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
 }
-
 fn bounded(report: &Report) -> Result<()> {
     ensure!(
         report.game_id == dk2b_report_types::DOTA_GAME_ID,
@@ -961,6 +1152,73 @@ mod tests {
     use super::*;
     fn sample() -> Report {
         serde_json::from_value(serde_json::json!({"version":1,"game_id":"dota2","id":"00000000-0000-0000-0000-000000000001","agent_version":"test","nickname":"","comment":"","created_ms":0,"summary":{"dota_match_id":"42","hero":"npc_dota_hero_sniper","mode":"All Pick","result":"Win","first_seen":0,"last_seen":1000},"cursor":{"packet_id":1,"requested_clock":30.},"packets":[{"id":1,"session_id":1,"received_ms":0,"clock":30.,"raw":{"hero":{"name":"npc_dota_hero_sniper","alive":true},"player":{"gold":100,"kills":5,"deaths":1,"assists":2,"gpm":400},"items":{"slot0":{"name":"item_boots"}}}},{"id":2,"session_id":1,"received_ms":1000,"clock":31.,"raw":{"hero":{"name":"npc_dota_hero_sniper","alive":true},"player":{"gold":101,"kills":6,"deaths":1,"assists":3,"gpm":405},"items":{"slot0":{"name":"item_boots"},"slot1":{"name":"item_blink"}}}}],"plans":[],"teammates":[],"chat":null,"timeline":{"heroes":["axe",null,null,null,null,"lina",null,null,null,null],"notes":[],"events":[],"tavern":[]}})).unwrap()
+    }
+    #[test]
+    fn parallel_gzip_is_single_member_across_many_chunks_and_validates_crc() {
+        let size = ParallelGzip::CHUNK * 4 + 123;
+        let mut state = 0x10203040u32;
+        let data: Vec<u8> = (0..size).map(|i| {
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            if i % 4 == 0 { state as u8 } else { (i % 251) as u8 }
+        }).collect();
+        let mut gzip = ParallelGzip::new(flate2::Compression::fast(), 4);
+        for chunk in data.chunks(8191) { gzip.write_all(chunk).unwrap(); }
+        let bytes = gzip.finish().unwrap();
+        let mut decoded = Vec::new();
+        flate2::bufread::GzDecoder::new(bytes.as_slice()).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, data);
+        let mut corrupt = bytes.clone();
+        let n = corrupt.len();
+        corrupt[n-8] ^= 0x01;
+        assert!(flate2::bufread::GzDecoder::new(corrupt.as_slice()).read_to_end(&mut Vec::new()).is_err());
+    }
+    #[test]
+    fn compression_progress_tracks_written_bytes_and_keeps_wire_compatible() {
+        let progress = AtomicU8::new(65);
+        let mut writer = ProgressWriter {inner: Vec::new(), done: 0, expected: 100, progress: Some(&progress)};
+        writer.write_all(&[0; 25]).unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed), 72);
+        writer.write_all(&[0; 25]).unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed), 79);
+        writer.write_all(&[0; 100]).unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed), 93);
+        let report = sample();
+        let compressed = encode_share_with_progress(&report, Some(&progress)).unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed), 94);
+        assert_eq!(serde_json::to_value(report).unwrap(),
+            serde_json::to_value(dk2b_report_wire::decode(&compressed).unwrap()).unwrap());
+    }
+    #[test]
+    fn prepared_export_reused_only_for_same_recording_and_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("prepared.dotamatch");
+        let bytes = encode_share(&sample()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let key = ShareKey {
+            db: tmp.path().join("matches.sqlite3"), id: 1, first_seen: 0,
+            last_seen: 1000, packets: 2, result: "Win".into(),
+            replay: crate::model::OfflineReplayStatus::Ready, source_bytes: Some(2000),
+            cursor: crate::model::ReviewCursor {packet_id: 1, requested_clock: Some(30.)},
+        };
+        let prepared = PreparedShare {
+            key: key.clone(), draft: draft(&sample(), path.clone(), &[]).unwrap(),
+            inventory: None, bytes: bytes.len() as u64,
+            modified: path.metadata().unwrap().modified().unwrap(),
+        };
+        assert!(prepared.usable(&key));
+        let mut changed = key.clone();
+        changed.cursor.packet_id = 2;
+        assert!(!prepared.usable(&changed));
+        changed = key.clone();
+        changed.replay = crate::model::OfflineReplayStatus::Processing;
+        assert!(!prepared.usable(&changed));
+        changed = key.clone();
+        changed.source_bytes = Some(3000);
+        assert!(!prepared.usable(&changed));
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(!prepared.usable(&key));
+        std::fs::remove_file(path).unwrap();
+        assert!(!prepared.usable(&key));
     }
     #[test]
     fn inventory_preview_only_emits_observed_delta_events() {

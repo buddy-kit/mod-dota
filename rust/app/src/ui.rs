@@ -1077,12 +1077,20 @@ impl BuddyApp {
             let db = self.prefs_path.parent().map(|p|p.join("matches.sqlite3"));
             let ready = archived && supported && !self.shared_export.pending() && db.as_ref().is_some_and(|p|p.is_file());
             let pending = self.shared_export.pending();
-            let label = if pending { self.shared_export.stage_label() } else {"Share"};
-            if pending { ui.add(egui::Spinner::new().size(14.)); ui.ctx().request_repaint_after(Duration::from_millis(100)); }
-            if ui.add_enabled(ready, egui::Button::new(label)).on_hover_text("Share this recorded Dota match with a Buddy friend (no AI or chat history)").on_disabled_hover_text(if pending {"Preparing the recording locally. The recipient picker opens when ready."}else{"Select a completed, loaded match."}).clicked()
+            let width = 126.0;
+            if pending {
+                ui.add(egui::ProgressBar::new(self.shared_export.progress())
+                    .desired_width(width).desired_height(ui.spacing().interact_size.y)
+                    .fill(egui::Color32::from_rgb(49, 126, 79))
+                    .text("Preparing share"))
+                    .on_hover_text("Reading recording, compressing and preparing the share card");
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            } else if ui.add_enabled(ready, egui::Button::new("Share").min_size(egui::vec2(width, 0.0)))
+                .on_hover_text("Share this recorded Dota match with a Buddy friend (no AI or chat history)")
+                .on_disabled_hover_text("Select a completed, loaded match.").clicked()
                 && let Some(db) = db
             {
-                self.shared_export.begin(ui.ctx(),db,detail.summary.id,ReviewCursor {packet_id: detail.packet_id,requested_clock: detail.requested_clock});
+                self.shared_export.begin(ui.ctx(), db, detail);
             }
         }
         self.report_button(ui, detail, supported);
