@@ -1504,11 +1504,14 @@ impl BuddyApp {
                 Err(_) => self.toasts.error("Overlay settings: worker stopped".into()),
             }
         }
-        if self.prefs == self.saved_prefs {
-            return;
+        let mut prefs=self.prefs.clone();
+        if host_overlay::managed(){
+            prefs.opacity=self.saved_prefs.opacity; prefs.scale_percent=self.saved_prefs.scale_percent;
+            prefs.compact=self.saved_prefs.compact; prefs.position=self.saved_prefs.position;
+            prefs.vulkan_position=self.saved_prefs.vulkan_position; prefs.layouts.active=self.saved_prefs.layouts.active.clone();
         }
+        if prefs == self.saved_prefs { return; }
         let path = self.prefs_path.clone();
-        let prefs = self.prefs.clone();
         let save = move || -> anyhow::Result<OverlayPrefs> {
             let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
             std::fs::write(&temporary, serde_json::to_vec_pretty(&prefs)?)?;
@@ -1533,7 +1536,7 @@ impl BuddyApp {
     fn overlay_panel(&mut self, ctx: &egui::Context) -> egui::Vec2 {
         let widget_bounds = ctx.content_rect();
         // Consume before child fields can interpret the same wheel as text scrolling.
-        if self.interactive {
+        if self.interactive && !host_overlay::managed() {
             let delta = ctx.input_mut(|i| {
                 if (i.modifiers.ctrl || i.modifiers.shift)
                     && i.pointer
@@ -1596,6 +1599,7 @@ impl BuddyApp {
             );
         }
         if self.interactive
+            && !host_overlay::managed()
             && let Some(pos) = ctx.input(|i| {
                 (i.pointer.primary_pressed() && i.pointer.primary_down())
                     .then(|| i.pointer.press_origin())

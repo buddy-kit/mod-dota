@@ -291,7 +291,7 @@ impl BuddyApp {
             if before != draft {
                 self.vulkan.mode_draft = Some(draft);
             }
-            if managed { ui.small("Overlay controls: Buddy Plugin Manager"); self.draw_overlay_controls(ui,keys); } else if !hosted {
+            if managed { ui.small("Overlay controls: Buddy Plugin Manager"); } else if !hosted {
                 self.draw_overlay_controls(ui, keys);
                 if controls.is_none() {
                     self.shortcut_settings(ui);
@@ -490,7 +490,7 @@ impl BuddyApp {
             if !hosted && (snapshot.dev_mode || self.settings_ui.pending_dev_mode == Some(true)) {
                 self.developer_settings(ui);
             }
-            if ui
+            if !super::host_overlay::managed() && ui
                 .add_sized(
                     [ui.available_width(), 27.],
                     Button::new(l.text("Open overlay editor")),

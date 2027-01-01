@@ -75,6 +75,7 @@ impl BuddyApp {
     }
 
     pub(super) fn overlay_profile_menu(&mut self, ui: &mut egui::Ui) {
+        if super::host_overlay::managed(){ui.weak("Overlay layout: Buddy Plugin Manager");return;}
         let l = lang(ui);
         ui.weak(l.text("Overlay profile"));
         let mut selected = None;

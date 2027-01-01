@@ -298,6 +298,7 @@ impl BuddyApp {
                     }
                 });
                 switcher(ui);
+                if !super::host_overlay::managed() {
                 let profile = ui.add_sized(
                     shell::HEADER_TOOL,
                     Button::new(
@@ -308,7 +309,6 @@ impl BuddyApp {
                 );
                 let profile = profile.on_hover_text(l.text("Overlay profile"));
                 egui::Popup::menu(&profile).show(|ui| self.overlay_profile_menu(ui));
-                if !super::host_overlay::managed() {
                     let toggle = ui.add_sized(
                         shell::HEADER_TOOL,
                         Button::new(

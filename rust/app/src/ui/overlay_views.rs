@@ -66,6 +66,10 @@ impl BuddyApp {
             Some(a) => Some(a.view.clone()),
             None => self.snapshot.clone(),
         };
+        if !playback && super::host_overlay::managed() {
+            let (phase,detail)=super::host_overlay::telemetry_phase(snapshot.as_deref(),super::host_overlay::now_ms());
+            if phase!="ready"{ui.strong("Buddy · Dota 2");ui.weak(detail);return None;}
+        }
         if !playback
             && let Some(raw) = snapshot.as_ref().and_then(|s| s.live.as_ref())
             && crate::custom_clash::recognized(raw)

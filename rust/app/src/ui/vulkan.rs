@@ -112,6 +112,12 @@ mod tests {
 impl BuddyApp {
     /// Stage the shared host selection. Actual Steam/GSI changes remain opt-in
     /// through the existing Apply setup button.
+    pub(super) fn hosted_overlay_status(&self)->(&'static str,&'static str) {
+        if self.vulkan.error.is_some(){("error","Vulkan integration error")}
+        else if self.prefs.mode!=Mode::Vulkan {("waiting","Apply Vulkan setup in Dota settings")}
+        else if !self.vulkan.connected {("waiting","Vulkan compositor not connected")}
+        else {host_overlay::telemetry_phase(self.snapshot.as_deref(),host_overlay::now_ms())}
+    }
     pub fn apply_hosted_renderer(&mut self, mode: Mode) {
         self.vulkan.hosted_renderer = Some(mode);
         self.vulkan.mode_draft = (self.prefs.mode != mode).then_some(mode);
@@ -235,6 +241,7 @@ impl BuddyApp {
                     }
                 }
                 if *key == egui::Key::Escape {
+                    if host_overlay::managed(){host_overlay::release_mouse(root);}
                     self.interactive = false;
                 }
             }
