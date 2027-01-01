@@ -12,6 +12,7 @@ mod chat_layout;
 mod chat_text;
 mod client;
 mod config;
+mod custom_clash;
 mod daemon;
 mod dev_notes;
 mod draft;

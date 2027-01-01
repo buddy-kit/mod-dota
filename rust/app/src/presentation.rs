@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 
 pub fn enrich(mut state: Value, prices: &Value) -> Value {
+    if crate::custom_clash::recognized(&state) { return state; }
     let estimate = crate::stats_port::compute_net_worth(state.clone(), prices.clone()).ok();
     let complete = state
         .get("items")

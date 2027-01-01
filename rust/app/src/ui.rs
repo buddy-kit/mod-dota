@@ -32,6 +32,7 @@ mod overlay_editor;
 mod overlay_roshan;
 mod overlay_view_rules;
 mod overlay_views;
+mod custom_clash_hud;
 mod pause_review;
 mod reports;
 use crate::history_row::clock_label;

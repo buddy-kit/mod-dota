@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 struct Inner {
     shop_visible: bool,
+    clash_schemas: Vec<String>,
     reference_match: Option<i64>,
     game_version: dk2b_dota_assets::reference::GameVersion,
     team: team::LiveTeam,
@@ -53,7 +54,7 @@ impl Inner {
     fn pause_stats(&self) -> Option<crate::overlay_metrics::round::Summary> {
         self.live
             .as_ref()
-            .filter(|raw| raw["map"]["paused"] == true)
+            .filter(|raw| !crate::custom_clash::recognized(raw) && raw["map"]["paused"] == true)
             .map(|_| self.round.summary.clone())
     }
 
@@ -537,6 +538,34 @@ async fn ingest(State(state): State<AppState>, bytes: Bytes) -> Response {
         let received = now_ms();
         s.health.received += 1;
         s.health.last_received = Some(received);
+        // Arcade is intentionally isolated from normal match capture and AI.
+        if crate::custom_clash::eligible(&packet, own.as_deref()) {
+            let entering = !s.live.as_ref().is_some_and(crate::custom_clash::recognized);
+            if entering {
+                s.store.close_sessions("entered Custom Hero Clash")?;
+                s.tracker.reset();
+                s.round=Default::default();
+                s.metrics=Default::default();
+                s.last_recorded_plan=None;
+                s.coach.reset();
+                s.farm.reset();
+                s.clash_schemas.clear();
+            }
+            s.live_match_id=None;
+            let schema = crate::custom_clash::schema(&packet);
+            if s.clash_schemas.len() < 12 && !s.clash_schemas.contains(&schema) {
+                eprintln!("CHC local GSI schema: {schema}");
+                s.clash_schemas.push(schema);
+            }
+            s.live=Some(crate::custom_clash::display_packet(&packet));
+            s.health.message="Custom Hero Clash: local HUD only (normal match history unchanged).".into();
+            s.share_local(&party);
+            return Ok((json!({"saved":false,"mode":"custom_hero_clash","live":true}),None));
+        }
+        // Never carry arcade fields into ordinary matches.
+        if s.live.as_ref().is_some_and(crate::custom_clash::recognized) {
+            s.live=None;
+        }
         let candidate = store::classify(&packet, own.as_deref());
         if let Err(reason) = candidate {
             s.health.ignored += 1;
@@ -1066,6 +1095,7 @@ pub async fn run(dir: PathBuf, config: Config) -> Result<()> {
             live: None,
             item_prices: Arc::new(item_prices),
             live_match_id: None,
+            clash_schemas: Vec::new(),
             health: Health {
                 recording: record_matches,
                 db_path: db_path.display().to_string(),
