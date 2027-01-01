@@ -2,6 +2,7 @@
 mod desktop;
 mod dev;
 mod hotkeys;
+mod host_overlay;
 mod party;
 mod recommendation_log;
 mod review_activity;
@@ -647,10 +648,12 @@ impl BuddyApp {
 
     fn native_events(&mut self, ctx: &egui::Context, desktop_input: bool) {
         let hosted = crate::plugin::controls(ctx).is_some();
+        let managed = host_overlay::managed();
+        if managed {self.hotkeys=None;host_overlay::poll(self,ctx);}
         if desktop_input && (self.tab != Tab::Settings || !ctx.input(|input| input.focused)) {
             self.settings_ui.hotkey_capture = None;
         }
-        if self.embedded_live {
+        if !managed && self.embedded_live {
             let selected = self.vulkan_selected();
             let needs_keys = self.game_focus.show_overlay(ctx, selected);
             // Returning to Dota must not leave the live shortcuts suspended.
@@ -662,15 +665,15 @@ impl BuddyApp {
             } else if !needs_keys || self.settings_ui.hotkey_capture.is_some() {
                 self.hotkeys = None;
             }
-        } else if self.settings_ui.hotkey_capture.is_none() && std::mem::take(&mut self.settings_ui.hotkeys_suspended) && !hosted {
+        } else if !managed && self.settings_ui.hotkey_capture.is_none() && std::mem::take(&mut self.settings_ui.hotkeys_suspended) && !hosted {
             self.hotkeys = Some(hotkeys::Global::new(ctx, &mut self.toasts, &self.prefs.hotkeys));
         }
         let capturing = self.settings_ui.hotkey_capture.is_some();
-        if !hosted {
+        if !hosted && !managed {
             // Unlike eframe, a process-isolated UI has no Win32 event loop.
             // Drain the hotkey helper window on its owning thread even with no host frames.
             #[cfg(windows)]
-            if self.embedded_live {
+            if !managed && self.embedded_live {
                 hotkeys::pump_embedded_windows_messages();
             }
             let before_shortcut = (self.overlay, self.interactive);
@@ -1487,7 +1490,7 @@ impl BuddyApp {
     }
 
     fn persist_prefs(&mut self, exiting: bool) {
-        if !self.visual_proof && !self.test_preview {
+        if !self.visual_proof && !self.test_preview && !host_overlay::managed() {
             self.prefs.enabled = self.overlay;
         }
         if let Some(task) = &self.prefs_write {
@@ -1501,11 +1504,14 @@ impl BuddyApp {
                 Err(_) => self.toasts.error("Overlay settings: worker stopped".into()),
             }
         }
-        if self.prefs == self.saved_prefs {
-            return;
+        let mut prefs=self.prefs.clone();
+        if host_overlay::managed(){
+            prefs.opacity=self.saved_prefs.opacity; prefs.scale_percent=self.saved_prefs.scale_percent;
+            prefs.compact=self.saved_prefs.compact; prefs.position=self.saved_prefs.position;
+            prefs.vulkan_position=self.saved_prefs.vulkan_position; prefs.layouts.active=self.saved_prefs.layouts.active.clone();
         }
+        if prefs == self.saved_prefs { return; }
         let path = self.prefs_path.clone();
-        let prefs = self.prefs.clone();
         let save = move || -> anyhow::Result<OverlayPrefs> {
             let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
             std::fs::write(&temporary, serde_json::to_vec_pretty(&prefs)?)?;
@@ -1530,7 +1536,7 @@ impl BuddyApp {
     fn overlay_panel(&mut self, ctx: &egui::Context) -> egui::Vec2 {
         let widget_bounds = ctx.content_rect();
         // Consume before child fields can interpret the same wheel as text scrolling.
-        if self.interactive {
+        if self.interactive && !host_overlay::managed() {
             let delta = ctx.input_mut(|i| {
                 if (i.modifiers.ctrl || i.modifiers.shift)
                     && i.pointer
@@ -1593,6 +1599,7 @@ impl BuddyApp {
             );
         }
         if self.interactive
+            && !host_overlay::managed()
             && let Some(pos) = ctx.input(|i| {
                 (i.pointer.primary_pressed() && i.pointer.primary_down())
                     .then(|| i.pointer.press_origin())

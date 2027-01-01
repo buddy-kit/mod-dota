@@ -3,6 +3,13 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'buddy-overlay-v1.json'
+      - 'scripts/build-plugin.py'
+      - 'Cargo.lock'
+      - '.github/workflows/plugin-release.yml'
 permissions:
   contents: write
   id-token: write
@@ -11,8 +18,8 @@ jobs:
     name: Release
     uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-2
     with:
-      # Buddy 0.4.2-rc1 SDK with Share v2 support in the paired host.
-      buddy_ref: f3db782191cd93c6249b99ef6174af030adba92d
+      # Buddy main with shared Windows overlay lifecycle and Share v2 support.
+      buddy_ref: 1f5586e3fc1090dff3b3565d66b27f1ee81bbf13
       plugin_id: dota2
       plugin_dir: mod-dota
       metadata_path: plugin.json

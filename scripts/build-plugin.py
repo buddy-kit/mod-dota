@@ -62,6 +62,7 @@ def main():
         exe.chmod(0o755)
     if is_windows:
         shutil.copy2(artifacts / "dk2b_vulkan_layer.dll", exe.parent)
+        shutil.copy2(ROOT / "buddy-overlay-v1.json", stage / "buddy-overlay-v1.json")
         # Separate marker ensures Windows hosts never enable old UI-only packages.
         (stage / "buddy-background-v1").write_text("dota-vulkan-windows-v1\n", encoding="utf-8")
     elif is_linux:
