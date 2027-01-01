@@ -308,25 +308,27 @@ impl BuddyApp {
                 );
                 let profile = profile.on_hover_text(l.text("Overlay profile"));
                 egui::Popup::menu(&profile).show(|ui| self.overlay_profile_menu(ui));
-                let toggle = ui.add_sized(
-                    shell::HEADER_TOOL,
-                    Button::new(
-                        RichText::new(glyph("eye"))
-                            .size(20.)
-                            .color(if self.overlay { GOLD } else { MUTED }),
-                    )
-                    .selected(self.overlay),
-                );
-                toggle.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
-                        true,
-                        self.overlay,
-                        l.text("Overlay"),
-                    )
-                });
-                if toggle.on_hover_text(l.text("Overlay")).clicked() {
-                    self.overlay = !self.overlay;
+                if !super::host_overlay::managed() {
+                    let toggle = ui.add_sized(
+                        shell::HEADER_TOOL,
+                        Button::new(
+                            RichText::new(glyph("eye"))
+                                .size(20.)
+                                .color(if self.overlay { GOLD } else { MUTED }),
+                        )
+                        .selected(self.overlay),
+                    );
+                    toggle.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Checkbox,
+                            true,
+                            self.overlay,
+                            l.text("Overlay"),
+                        )
+                    });
+                    if toggle.on_hover_text(l.text("Overlay")).clicked() {
+                        self.overlay = !self.overlay;
+                    }
                 }
             });
         });

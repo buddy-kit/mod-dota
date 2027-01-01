@@ -185,7 +185,7 @@ impl BuddyApp {
         self.dota_game_settings(ui, true);
     }
 
-    fn dota_game_settings(&mut self, ui: &mut Ui, hosted: bool) {
+    fn dota_game_settings(&mut self, ui: &mut Ui, hosted: bool) { let managed=super::host_overlay::managed(); let hosted = hosted || managed;
         let controls = crate::plugin::controls(ui.ctx());
         let local = self.prefs.hotkeys.clone();
         let keys = controls
@@ -291,7 +291,7 @@ impl BuddyApp {
             if before != draft {
                 self.vulkan.mode_draft = Some(draft);
             }
-            if !hosted {
+            if managed { ui.small("Overlay controls: Buddy Plugin Manager"); self.draw_overlay_controls(ui,keys); } else if !hosted {
                 self.draw_overlay_controls(ui, keys);
                 if controls.is_none() {
                     self.shortcut_settings(ui);
@@ -300,7 +300,7 @@ impl BuddyApp {
         });
     }
 
-    pub fn overlay_controls_hosted(&mut self, ui: &mut Ui) {
+    pub fn overlay_controls_hosted(&mut self, ui: &mut Ui) { if super::host_overlay::managed(){ui.small("Overlay controls: Buddy Plugin Manager");return;}
         let controls = crate::plugin::controls(ui.ctx());
         let local = self.prefs.hotkeys.clone();
         let keys = controls
@@ -389,7 +389,7 @@ impl BuddyApp {
     fn draw_overlay_controls(&mut self, ui: &mut Ui, keys: [&str; 2]) {
         let l = lang(ui);
         ui.separator();
-        ui.horizontal(|ui| {
+        if !super::host_overlay::managed() { ui.horizontal(|ui| {
             desktop::switch(ui, &mut self.interactive, l.text("Use mouse in overlay"))
                 .on_hover_text(
                 l.text(
@@ -398,7 +398,7 @@ impl BuddyApp {
                 .replace("Alt+I", keys[1]),
             );
             ui.small(keys[1]);
-        });
+        }); }
         ui.horizontal_wrapped(|ui| {
             ui.horizontal(|ui| {
                 ui.small(l.text("Transparency"));

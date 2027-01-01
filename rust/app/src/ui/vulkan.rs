@@ -215,7 +215,7 @@ impl BuddyApp {
                 ..
             } = event
             {
-                if self.vulkan.last_shortcut.elapsed() > Duration::from_millis(150) {
+                if !host_overlay::managed() && self.vulkan.last_shortcut.elapsed() > Duration::from_millis(150) {
                     let shortcut = if let Some((names, encode)) = crate::plugin::controls(root) {
                         encode(*key, *modifiers)
                             .and_then(|name| names.iter().position(|k| *k == name))
