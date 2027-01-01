@@ -91,6 +91,9 @@ pub(super) fn render(ui: &mut Ui, raw: &Value, ru: bool) {
         "Arcade • Local live HUD",
         "Кастомка • Локальный HUD",
     ));
+    if let Some(mode) = name(&raw["map"]["game_mode_name"]) {
+        ui.strong(mode);
+    }
     ui.separator();
     if let Some(hero) = name(&raw["hero"]["name"]) {
         ui.heading(hero);
@@ -151,4 +154,42 @@ pub(super) fn render(ui: &mut Ui, raw: &Value, ru: bool) {
         ru,
     );
     list(ui, &raw["items"], localized(ru, "Items", "Предметы"), ru);
+    if raw["map"]["team_size"].as_u64() == Some(2) {
+        ui.separator();
+        ui.heading(localized(ru, "Duo partner", "Напарник"));
+        let p = &raw["chc_partner"];
+        if p.is_null() {
+            ui.small(localized(
+                ru,
+                "Partner telemetry not supplied",
+                "Нет данных напарника",
+            ));
+        } else {
+            if let Some(hero) = name(&p["hero"]["name"]) {
+                ui.strong(hero);
+            }
+            stat(ui, localized(ru, "Level", "Уровень"), &p["hero"]["level"]);
+            bar(
+                ui,
+                &p["hero"]["health"],
+                &p["hero"]["max_health"],
+                "HP",
+                Color32::from_rgb(71, 165, 101),
+            );
+            bar(
+                ui,
+                &p["hero"]["mana"],
+                &p["hero"]["max_mana"],
+                "MP",
+                Color32::from_rgb(72, 113, 202),
+            );
+            list(
+                ui,
+                &p["abilities"],
+                localized(ru, "Abilities", "Способности"),
+                ru,
+            );
+            list(ui, &p["items"], localized(ru, "Items", "Предметы"), ru);
+        }
+    }
 }

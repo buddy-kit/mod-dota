@@ -1,9 +1,7 @@
-# Custom Hero Clash local live preview
+# Custom Hero Clash local mode
 
-The Workshop add-on 2141071809 identifies itself as custom_hero_clash in its installed publish metadata. This prototype selects a separate HUD only for explicit matching GSI map metadata and an authenticated, active local player. Installed add-ons alone never imply that the current match is CHC.
+Steam Workshop 2141071809: https://steamcommunity.com/sharedfiles/filedetails/?id=2141071809 . Official community: https://discord.gg/custom-hero-clash-694060511209324585 . CHC uses hero/ability drafting, creep rounds, bosses, arena duels, FFA, Duos and 6v6 rather than vanilla lanes.
 
-The HUD consumes only local hero HP/MP, level, gold, ability/item name, level, cooldown and charges, and explicit round/wave/boss/duel fields when provided. No inference from standard Dota timers or hidden state. Missing addon-specific fields remain unavailable. Match history, coaching, economy estimates and network game sharing use the original standard pipeline, not the arcade data.
+Capture only explicitly identified CHC GSI of the active local player. The mode is Custom CHC in the existing match list. Arcade IDs are namespaced, archived using elapsed capture time, and do not request Valve replays or run vanilla map/economy/coaching analytics. Unknown results remain unknown; no guessing successful duels or boss kills. The historical screen reuses the actual HUD and timeline. The local solo HUD shows HP/MP, gold, drafted abilities, items and any explicitly supplied wave, boss and duel fields. Duo partner data appear only if the local GSI explicitly supplies a two-player team and one same-team partner. No spectator, auth, chat, arbitrary enemy data, or automation.
 
-For the first live run, the daemon logs at most twelve distinct schemas (bounded field names, never values, tokens or account IDs). The actual local GSI packet shape must still be confirmed in a real CHC lobby. If the addon does not expose a stable identifier or round data, do not guess from workshop installation; use another authorized game-provided source or leave it unavailable.
-
-This is a local preview; no game modification, memory inspection, automation or publication. Ordinary Dota is unaffected.
+Installed workshop metadata is not evidence that the player is currently playing that addon. The actual live schema is logged as bounded field names; unknown addon fields stay unavailable. No game modifications. This is a local Windows demo, pending real CHC GSI validation.

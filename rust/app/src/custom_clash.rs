@@ -1,9 +1,10 @@
-//! Custom Hero Clash is a live-only local HUD. Standard match analytics must
+//! Custom Hero Clash uses a separate local capture and HUD. Standard match analytics must
 //! never interpret arcade-specific teams, items or rounds as normal Dota.
 use crate::model::text_at;
 use serde_json::{Value, json};
 
 const ADDON: &str = "custom_hero_clash";
+pub const MODE: &str = "Custom CHC";
 
 pub fn recognized(raw: &Value) -> bool {
     let name = text_at(raw, "/map/customgamename");
@@ -102,6 +103,12 @@ pub fn display_packet(raw: &Value) -> Value {
         &[
             "game_state",
             "clock_time",
+            "game_time",
+            "matchid",
+            "round_type",
+            "game_mode_name",
+            "name",
+            "team_size",
             "paused",
             "round",
             "wave",
@@ -110,12 +117,60 @@ pub fn display_packet(raw: &Value) -> Value {
         ],
     );
     map["customgamename"] = json!(ADDON);
+    // Verified map names in the installed Workshop VPK; only after addon identity is known.
+    match text_at(raw, "/map/name").as_str() {
+        "duos" => {
+            map["team_size"] = json!(2);
+            map["game_mode_name"] = json!("Duos");
+        }
+        "ffa" => {
+            map["team_size"] = json!(1);
+            map["game_mode_name"] = json!("FFA");
+        }
+        "6v6" => {
+            map["team_size"] = json!(6);
+            map["game_mode_name"] = json!("6v6");
+        }
+        _ => {}
+    }
     json!({
         "map":map,
         "hero":fields(&raw["hero"], &["name","level","health","max_health","mana","max_mana","alive"]),
         "player":fields(&raw["player"], &["gold","kills","deaths","assists"]),
         "abilities":slots(&raw["abilities"], &["name","level","cooldown","can_cast"], "ability"),
         "items":slots(&raw["items"], &["name","cooldown","charges"], "slot"),
+        "chc_partner":partner(raw),
+    })
+}
+
+// Only explicitly identified same-team observations, no enemy roster or inferred partner.
+fn partner(raw: &Value) -> Value {
+    let team = text_at(raw, "/player/team_name");
+    let own = text_at(raw, "/player/steamid");
+    if team.is_empty()
+        || own.is_empty()
+        || (raw["map"]["team_size"].as_u64() != Some(2) && text_at(raw, "/map/name") != "duos")
+    {
+        return Value::Null;
+    }
+    let Some(players) = raw["teammates"].as_object() else {
+        return Value::Null;
+    };
+    let mut candidates = players.values().filter(|p| {
+        let id = text_at(p, "/steamid");
+        !id.is_empty() && id != own && text_at(p, "/team_name") == team
+    });
+    let Some(p) = candidates.next() else {
+        return Value::Null;
+    };
+    if candidates.next().is_some() {
+        return Value::Null;
+    }
+    json!({
+        "hero":fields(&p["hero"], &["name","level","health","max_health","mana","max_mana","alive"]),
+        "player":fields(p, &["gold"]),
+        "abilities":slots(&p["abilities"], &["name","level","cooldown","can_cast"], "ability"),
+        "items":slots(&p["items"], &["name","cooldown","charges"], "slot")
     })
 }
 
@@ -153,6 +208,80 @@ mod tests {
         "abilities":{"ability0":{"name":"axe_berserkers_call","cooldown":3,"level":1}},
         "items":{"slot0":{"name":"item_blink"}},"allplayers":{"secret":true}})
     }
+    #[test]
+    fn local_capture_keeps_rounds_together_and_separates_modes() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = crate::store::Store::open(&d.path().join("matches.sqlite3")).unwrap();
+        let mut p = packet();
+        p["map"]["clock_time"] = json!(50);
+        let id = s.append(&p, 1000).unwrap();
+        p["map"]["wave"] = json!(5);
+        p["map"]["clock_time"] = json!(2);
+        assert_eq!(s.append(&p, 2000).unwrap(), id);
+        p["map"]["matchid"] = json!("12345678");
+        assert_eq!(s.append(&p, 3000).unwrap(), id);
+        let detail = s.detail_at(id, Some(1.)).unwrap();
+        assert_eq!(detail.summary.mode, MODE);
+        assert_eq!(detail.summary.packets, 3);
+        assert_eq!(detail.latest["map"]["wave"], 5);
+        assert_eq!(detail.clock_bounds, Some([0., 2.]));
+        assert!(detail.latest.get("auth").is_none());
+        assert!(detail.latest["player"].get("steamid").is_none());
+        assert!(detail.graphs.is_empty());
+        s.close_sessions("left Custom Hero Clash").unwrap();
+        p["map"]["matchid"] = json!("0");
+        assert_ne!(s.append(&p, 4000).unwrap(), id);
+        p["map"]["customgamename"] = json!("");
+        p["map"]["name"] = json!("dota");
+        p["map"]["game_mode"] = json!(23);
+        p["map"]["matchid"] = json!("12345678");
+        p["player"]["team_name"] = json!("radiant");
+        let vanilla = s.append(&p, 5000).unwrap();
+        assert_ne!(vanilla, id);
+        assert_eq!(
+            s.list()
+                .unwrap()
+                .iter()
+                .find(|r| r.id == vanilla)
+                .unwrap()
+                .mode,
+            "Turbo"
+        );
+    }
+
+    #[test]
+    fn inspect_existing_local_archive_if_requested() {
+        let Ok(path) = std::env::var("CHC_INSPECT_ARCHIVE") else {
+            return;
+        };
+        let s = crate::store::Store::read_only(std::path::Path::new(&path)).unwrap();
+        let mut q = s
+            .connection()
+            .prepare("SELECT mode,COUNT(*) FROM matches GROUP BY mode ORDER BY mode")
+            .unwrap();
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap();
+        for row in rows {
+            let (mode, count) = row.unwrap();
+            println!("Archive mode {mode}: {count}");
+        }
+        let count:i64=s.connection().query_row("SELECT COUNT(*) FROM matches m WHERE EXISTS (SELECT 1 FROM gsi_packets_read p WHERE p.match_id=m.id AND (lower(json_extract(p.raw_json,'$.map.customgamename')) IN ('custom_hero_clash','2141071809') OR lower(json_extract(p.raw_json,'$.map.name'))='custom_hero_clash'))",[],|r|r.get(0)).unwrap();
+        println!("Recorded CHC matches: {count}");
+    }
+
+    #[test]
+    fn duo_partner_is_explicit_and_never_enemy_or_identity() {
+        let mut p = packet();
+        p["map"]["team_size"] = json!(2);
+        p["teammates"] = json!({"a":{"steamid":"76561197960265730","team_name":"custom1","hero":{"name":"npc_dota_hero_lina","health":100}},"b":{"steamid":"76561197960265731","team_name":"custom2","hero":{"name":"npc_dota_hero_axe"}}});
+        let d = display_packet(&p);
+        assert_eq!(d["chc_partner"]["hero"]["name"], "npc_dota_hero_lina");
+        assert!(!d.to_string().contains("76561197960265730"));
+        p["map"]["team_size"] = json!(1);
+        assert!(display_packet(&p)["chc_partner"].is_null());
+    }
+
     #[test]
     fn exact_addon_and_own_player_including_custom_teams() {
         let mut p = packet();
