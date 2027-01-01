@@ -313,9 +313,24 @@ impl BuddyApp {
     }
 
     fn shortcut_settings(&mut self, ui: &mut Ui) {
+        ui.separator();
+        let section = egui::CollapsingHeader::new(lang(ui).text("Overlay shortcuts"))
+            .id_salt("overlay-shortcut-capture")
+            .default_open(false)
+            .show(ui, |ui| self.shortcut_fields(ui));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("shortcut-header"), section.header_response.rect));
+        // Collapsing the editor must release capture so live game hotkeys resume.
+        if (section.body_returned.is_none() || section.header_response.clicked())
+            && self.settings_ui.hotkey_capture.take().is_some()
+        {
+            ui.memory_mut(|m| m.stop_text_input());
+        }
+    }
+
+    fn shortcut_fields(&mut self, ui: &mut Ui) {
         use super::hotkeys::{self, Shortcut};
         let l = lang(ui);
-        ui.separator();
         let was_capturing = self.settings_ui.hotkey_capture.is_some();
         if let Some(target) = self.settings_ui.hotkey_capture {
             if let Some(result) = hotkeys::capture_key(ui.ctx()) {
@@ -706,6 +721,7 @@ fn shortcut_button_records_physical_chord_and_persists_without_apply() {
     app.tab = super::Tab::Settings;
     app.test_preview = true;
     let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.0);
     let draw = |app: &mut BuddyApp, events: Vec<egui::Event>| {
         let _ = ctx.run(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 160.))),
@@ -717,6 +733,15 @@ fn shortcut_button_records_physical_chord_and_persists_without_apply() {
             egui::CentralPanel::default().show(ctx, |ui| app.shortcut_settings(ui));
         });
     };
+    draw(&mut app, vec![]);
+    assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("shortcut-button", 0usize)))).is_none());
+    let header = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("shortcut-header"))).unwrap();
+    let click_header = |pressed| egui::Event::PointerButton {
+        pos: header.center(), button: egui::PointerButton::Primary, pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(&mut app, vec![egui::Event::PointerMoved(header.center()), click_header(true)]);
+    draw(&mut app, vec![click_header(false)]);
     draw(&mut app, vec![]);
     let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("shortcut-button", 0usize)))).unwrap();
     let click = |pressed| egui::Event::PointerButton {
@@ -744,6 +769,13 @@ fn shortcut_button_records_physical_chord_and_persists_without_apply() {
     draw(&mut app, vec![click(false)]);
     assert!(app.settings_ui.hotkey_capture.is_some());
     draw(&mut app, vec![key(egui::Key::Escape, None, egui::Modifiers::NONE)]);
+    assert!(app.settings_ui.hotkey_capture.is_none());
+    assert_eq!(app.prefs.hotkeys.overlay, "Ctrl+Shift+K");
+    draw(&mut app, vec![egui::Event::PointerMoved(rect.center()), click(true)]);
+    draw(&mut app, vec![click(false)]);
+    assert!(app.settings_ui.hotkey_capture.is_some());
+    draw(&mut app, vec![egui::Event::PointerMoved(header.center()), click_header(true)]);
+    draw(&mut app, vec![click_header(false)]);
     assert!(app.settings_ui.hotkey_capture.is_none());
     assert_eq!(app.prefs.hotkeys.overlay, "Ctrl+Shift+K");
 }
