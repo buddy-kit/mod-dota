@@ -237,6 +237,10 @@ impl PauseReview {
         ctx: &egui::Context,
         _knowledge: &crate::chat_text::ChatText,
     ) {
+        if snapshot.live.as_ref().is_some_and(crate::custom_clash::recognized) {
+            *self = Self::default();
+            return;
+        }
         if self.match_id != snapshot.live_match_id || snapshot.live.is_none() {
             *self = Self {
                 match_id: snapshot.live_match_id,

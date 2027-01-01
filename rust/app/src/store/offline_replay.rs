@@ -1120,7 +1120,20 @@ pub(crate) struct ExportReplay {
     frames: Vec<Frame>,
     index: Index,
 }
+pub(crate) fn apply_shared(target:&mut Value,overlay:Value,hero:&str){
+ if let Some(patch)=focus(overlay,hero,target["player"]["team_name"].as_str()){enrich(target,patch);}
+}
 impl ExportReplay {
+ pub(crate) fn shared_frames(self)->Result<Vec<(i64,String)>>{
+ self.frames.into_iter().map(|mut frame|{
+ crate::report_export::scrub_share_value(&mut frame.raw);
+ Ok((frame.clock,serde_json::to_string(&frame.raw)?))
+ }).collect()
+ }
+ pub(crate) fn review(&self)->dota_review::report::ReviewIndex{
+ dota_review::report::ReviewIndex{version:dota_review::report::INDEX_VERSION,graphs:self.index.graphs.clone(),activity:self.index.activity.clone(),deaths:self.index.deaths.clone(),..Default::default()}
+ }
+
     pub(crate) fn tracks(&self) -> &dota_review::replay_tracks::Tracks {
         &self.index.tracks
     }

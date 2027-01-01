@@ -32,6 +32,7 @@ mod overlay_editor;
 mod overlay_roshan;
 mod overlay_view_rules;
 mod overlay_views;
+mod custom_clash_hud;
 mod pause_review;
 mod reports;
 use crate::history_row::clock_label;
@@ -1069,6 +1070,7 @@ impl BuddyApp {
 
     fn review_actions(&mut self, ui: &mut egui::Ui, detail: &MatchDetail) {
         let l = lang(ui);
+        if detail.summary.mode == crate::custom_clash::MODE { return; }
         if detail.summary.dota_match_id.parse::<u64>().is_ok_and(|id|id>0) {
             use crate::model::OfflineReplayStatus::*;
             let status=detail.summary.offline_replay;
@@ -1155,7 +1157,7 @@ impl BuddyApp {
             show_back.then_some(&mut back),
             self,
         );
-        if let Some(time) = self.review_combat(ui, detail, target.clock) {
+        if detail.summary.mode != crate::custom_clash::MODE && let Some(time) = self.review_combat(ui, detail, target.clock) {
             target.clock = Some(time);
         }
         if back {
@@ -1369,6 +1371,14 @@ impl BuddyApp {
         ui.spacing_mut().item_spacing.y = 4.0;
         let id = detail.summary.id;
         self.review_timeline(ui, detail, show_back);
+        if detail.summary.mode == crate::custom_clash::MODE {
+            let ru=lang(ui).code()=="ru";
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label("Custom CHC - local GSI recording (no downloadable replay)");
+                custom_clash_hud::render(ui, &detail.latest, ru);
+            });
+            return;
+        }
         let analysis_clock = self.review_target.filter(|t|t.id==id).map_or(detail.requested_clock.or(detail.clock),|t|t.clock.or_else(||detail.clock_bounds.map(|b|b[1])).or(detail.clock));
         let offline = detail.offline_stats.as_ref().filter(|s| s.has_data());
         let game_chat = detail.offline_chat.as_ref();

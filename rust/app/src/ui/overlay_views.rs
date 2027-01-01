@@ -66,6 +66,14 @@ impl BuddyApp {
             Some(a) => Some(a.view.clone()),
             None => self.snapshot.clone(),
         };
+        if !playback
+            && let Some(raw) = snapshot.as_ref().and_then(|s| s.live.as_ref())
+            && crate::custom_clash::recognized(raw)
+        {
+            let ru = crate::i18n::lang(ui).code() == "ru";
+            super::custom_clash_hud::render(ui, raw, ru);
+            return None;
+        }
         let pause = match archive.as_mut() {
             Some(a) => &mut a.pause,
             None => &mut self.pause_review,
@@ -516,6 +524,32 @@ pub(super) use dota_review::combat_strip::hero_tile;
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn custom_clash_hud_fits_compact_and_full_width_and_leaves_standard_view_intact() {
+        let (mut app, _commands, _dir) = super::super::review_layout_tests::archived_app();
+        let ctx = egui::Context::default();
+        crate::ui::install_font(&ctx);
+        for width in [184., 320.] {
+            for mode in ["custom_hero_clash", ""] {
+                let snapshot = std::sync::Arc::make_mut(app.snapshot.as_mut().unwrap());
+                snapshot.live_match_id = None;
+                snapshot.live = Some(json!({
+                    "map":{"customgamename":mode,"game_state":"DOTA_GAMERULES_STATE_GAME_IN_PROGRESS","wave":4},
+                    "hero":{"name":"npc_dota_hero_axe","health":500,"max_health":700,"mana":40,"max_mana":100,"level":7},
+                    "player":{"gold":421},
+                    "abilities":{"ability0":{"name":"axe_berserkers_call","cooldown":3,"level":1}},
+                    "items":{"slot0":{"name":"item_blink"}}
+                }));
+                let _ = ctx.run(egui::RawInput {screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,500.))),..Default::default()}, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_overlay_view(ui,None);
+                        assert!(ui.min_rect().right() <= width + 1.);
+                    });
+                });
+            }
+        }
+    }
+
     #[test]
     fn all_views_share_one_phase_resolver_and_dismissed_pause_returns_to_match() {
         assert_eq!(resolve(None, false), View::Party);

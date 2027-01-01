@@ -136,6 +136,7 @@ pub fn sanitize(mut v: Value) -> Value {
 }
 
 pub fn mode_name(v: &Value) -> String {
+    if crate::custom_clash::recognized(v) { return crate::custom_clash::MODE.into(); }
     if is_local_test(v) {
         return "Local bots / test".into();
     }
@@ -154,6 +155,7 @@ pub fn mode_name(v: &Value) -> String {
 }
 
 fn result_name(v: &Value) -> &'static str {
+    if crate::custom_clash::recognized(v) { return "Unknown"; }
     let winner = text_at(v, "/map/win_team");
     if !matches!(winner.as_str(), "radiant" | "dire") {
         return "Unknown";
@@ -272,11 +274,35 @@ impl Store {
         let mut next_local = None;
         let mut legacy_key = None;
         let mut late_local = false;
-        let id = if let Some(real) = positive_match_id(packet) {
+        let clash = crate::custom_clash::recognized(packet);
+        let id = if clash {
+            // Namespace every arcade recording, including a positive native ID.
+            // Never merge it with a normal match or ask Valve for its replay.
+            let stamp = local_resume::Stamp::from(packet);
+            let native = positive_match_id(packet);
+            let stable = native.as_ref().map(|real| format!("local:chc:match:{real}"));
+            let previous = self.local_game.as_ref().filter(|o| {
+                o.account == account && o.id.starts_with("local:chc:")
+                    && !o.state.starts_new_clash(&stamp)
+                    && (0..=60_000).contains(&received.saturating_sub(o.received))
+                    && stable.as_ref().is_none_or(|id| !o.id.starts_with("local:chc:match:") || &o.id == id)
+            });
+            let id = match (stable, previous) {
+                (Some(real), Some(old)) if old.id != real => {
+                    legacy_key = Some(old.id.clone());
+                    real
+                }
+                (Some(real), _) => real,
+                (None, Some(old)) => old.id.clone(),
+                (None, None) => format!("local:chc:{}", uuid::Uuid::new_v4()),
+            };
+            next_local = Some(local_resume::Capture { id: id.clone(), account: account.clone(), state: stamp, received });
+            id
+        } else if let Some(real) = positive_match_id(packet) {
             // Some games acquire their public ID only after hero selection.
             if let Some(old) = self.local_game.as_ref().filter(|old| {
                 old.account == account
-                    && old.id.starts_with("local:")
+                    && old.id.starts_with("local:") && !old.id.starts_with("local:chc:")
                     && old.state.continues_draft(
                         &local_resume::Stamp::from(packet),
                         received.saturating_sub(old.received),
@@ -356,9 +382,19 @@ impl Store {
             |r| r.get(0),
         )?;
         let mut enriched = packet.clone();
-        crate::draft::inherit(&tx, match_id, &mut enriched)?;
+        if clash {
+            // Store only the curated HUD packet, not player IDs, GSI tokens, chat or hidden data.
+            enriched = crate::custom_clash::display_packet(packet);
+        } else {
+            crate::draft::inherit(&tx, match_id, &mut enriched)?;
+        }
         let packet = &enriched;
         let raw = serde_json::to_string(packet)?;
+        // Arcade wave clocks may reset. Seek by elapsed capture time, not wave timer.
+        let archive_clock = if clash {
+            let first: i64 = tx.query_row("SELECT first_seen FROM matches WHERE id=?1", [match_id], |r|r.get(0))?;
+            Some(received.saturating_sub(first).max(0) as f64 / 1000.)
+        } else { packet.pointer("/map/clock_time").and_then(Value::as_f64) };
         // Each run/resume and each transition away/back creates a distinct capture session.
         tx.execute("UPDATE capture_sessions SET ended_at=(SELECT MAX(received_at) FROM gsi_packets WHERE session_id=capture_sessions.id),close_reason='match changed' WHERE ended_at IS NULL AND match_id<>?1", [match_id])?;
         let session: Option<i64> = tx.query_row("SELECT id FROM capture_sessions WHERE match_id=?1 AND run_id=?2 AND ended_at IS NULL", params![match_id,self.run_id], |r| r.get(0)).optional()?;
@@ -376,10 +412,12 @@ impl Store {
             }
         };
         tx.execute("INSERT INTO main.gsi_packets(match_id,session_id,received_at,provider_timestamp,game_clock,raw_json,pack_version) VALUES(?1,?2,?3,?4,?5,?6,1)",
-            params![match_id, session_id, received, packet.pointer("/provider/timestamp").and_then(Value::as_i64), packet.pointer("/map/clock_time").and_then(Value::as_f64),raw])?;
+            params![match_id, session_id, received, packet.pointer("/provider/timestamp").and_then(Value::as_i64), archive_clock,raw])?;
         let packet_id = tx.last_insert_rowid();
-        crate::observed_enemies::record(&tx, match_id, packet_id, packet)?;
-        crate::kill_events::record(&tx, match_id, packet_id, session_id, received, packet)?;
+        if !clash {
+            crate::observed_enemies::record(&tx, match_id, packet_id, packet)?;
+            crate::kill_events::record(&tx, match_id, packet_id, session_id, received, packet)?;
+        }
         tx.commit()?;
         self.run_id = next_run_id;
         self.local_game = next_local;
@@ -507,6 +545,17 @@ impl Store {
                 [id], fields)?,
         };
         let mut latest = serde_json::from_str(&raw)?;
+        if row.mode == crate::custom_clash::MODE {
+            return Ok(MatchDetail {
+                analytics_pending:false, offline_stats:None, offline_chat:None,
+                recommendation_history:Default::default(), activity:Default::default(),
+                death_analytics:Default::default(), graphs:Vec::new(), combat:Default::default(),
+                snapshot_bytes:Some(blocks::recording_bytes(&self.db, id)?),
+                transfer_bytes_estimate:None,last_transfer_bytes:None,
+                replay:Default::default(),teammates:Vec::new(),summary:row,latest,
+                timeline:Default::default(),packet_id,clock,clock_bounds,requested_clock,
+            });
+        }
         let teammates = if let Some(t) = requested_clock.or(clock) {
             let mut members = crate::team_state::history_at(&self.db, id, t)?;
             crate::team_state::proximity_at(&self.db, id, t, &latest, &mut members)?;

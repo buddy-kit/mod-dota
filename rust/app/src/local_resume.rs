@@ -113,6 +113,16 @@ impl Stamp {
             && anchors.iter().all(|(a, b)| a == b)
     }
 
+    // Round and duel clocks may reset, and abilities/hero can change in arcade.
+    pub fn starts_new_clash(&self, next: &Self) -> bool {
+        (self.phase == ENDED && next.phase != ENDED)
+            || (self.phase == LIVE && !matches!(next.phase.as_str(), LIVE | ENDED | ""))
+            || self
+                .game_time
+                .zip(next.game_time)
+                .is_some_and(|(a, b)| b < a - 5.)
+    }
+
     pub fn starts_new_game(&self, next: &Self) -> bool {
         if (!self.team.is_empty() && !next.team.is_empty() && self.team != next.team)
             || self.slot.zip(next.slot).is_some_and(|(a, b)| a != b)
@@ -158,7 +168,7 @@ fn latest_local(db: &Connection, account: &str, finished: bool) -> Result<Option
     let row = db.query_row("SELECT m.dota_match_id,p.received_at,p.raw_json
         FROM matches m JOIN gsi_packets_read p ON p.id=(SELECT id FROM gsi_packets_read WHERE match_id=m.id ORDER BY id DESC LIMIT 1)
         WHERE m.id=(SELECT id FROM matches WHERE account_id=? ORDER BY last_seen DESC,id DESC LIMIT 1)
-        AND m.dota_match_id LIKE 'local:%' AND (?2 OR m.result='Unknown')", rusqlite::params![account, finished],
+        AND m.dota_match_id LIKE 'local:%' AND m.mode<>'Custom CHC' AND (?2 OR m.result='Unknown')", rusqlite::params![account, finished],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).optional()?;
     row.map(|(id, received, raw)| {
         Ok(Previous {

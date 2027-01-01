@@ -1,0 +1,7 @@
+# Custom Hero Clash local mode
+
+Steam Workshop 2141071809: https://steamcommunity.com/sharedfiles/filedetails/?id=2141071809 . Official community: https://discord.gg/custom-hero-clash-694060511209324585 . CHC uses hero/ability drafting, creep rounds, bosses, arena duels, FFA, Duos and 6v6 rather than vanilla lanes.
+
+Capture only explicitly identified CHC GSI of the active local player. The mode is Custom CHC in the existing match list. Arcade IDs are namespaced, archived using elapsed capture time, and do not request Valve replays or run vanilla map/economy/coaching analytics. Unknown results remain unknown; no guessing successful duels or boss kills. The historical screen reuses the actual HUD and timeline. The local solo HUD shows HP/MP, gold, drafted abilities, items and any explicitly supplied wave, boss and duel fields. Duo partner data appear only if the local GSI explicitly supplies a two-player team and one same-team partner. No spectator, auth, chat, arbitrary enemy data, or automation.
+
+Installed workshop metadata is not evidence that the player is currently playing that addon. The actual live schema is logged as bounded field names; unknown addon fields stay unavailable. No game modifications. This is a local Windows demo, pending real CHC GSI validation.

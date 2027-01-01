@@ -9,10 +9,16 @@ use std::{
     collections::BTreeMap,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, atomic::{AtomicU8,Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
 };
 
-pub const FORMAT: &str = "dota-match-v1";
+#[path = "share_blocks.rs"]
+mod blocks;
+pub const FORMAT: &str = "dota-match-v2";
 const MAX_PACKETS: usize = 100_000;
 const MAX_OBSERVATIONS: usize = 200_000;
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
@@ -192,94 +198,165 @@ impl PreviewSeries {
             i32::try_from(value).ok()
         }
         // Bound exactly as the eventual recording validator does.
-        let Some(t) = clock.filter(|t| (-1800. ..=24000.).contains(t)) else { return; };
+        let Some(t) = clock.filter(|t| (-1800. ..=24000.).contains(t)) else {
+            return;
+        };
         let stamp = (t * 1000.).round() as i64;
         self.first = Some(self.first.map_or(stamp, |first| first.min(stamp)));
         let player = &raw["player"];
         if t >= 30. {
-            if let Some(v) = measured(&player["gpm"]) { self.gpm.insert(stamp, v); }
-            if let Some(v) = measured(&player["xpm"]) { self.xpm.insert(stamp, v); }
+            if let Some(v) = measured(&player["gpm"]) {
+                self.gpm.insert(stamp, v);
+            }
+            if let Some(v) = measured(&player["xpm"]) {
+                self.xpm.insert(stamp, v);
+            }
         }
-        if let Some(v) = measured(&player["kills"]) { self.kills.insert(stamp, v); }
+        if let Some(v) = measured(&player["kills"]) {
+            self.kills.insert(stamp, v);
+        }
         // Missing item observations do not imply a sale or empty slot. Read
         // only the locally observed hero's public game item IDs, no courier or
         // teammate records, player identities, raw JSON or report fields.
-        if !self.inventory_overflow && let Some(items) = raw["items"].as_object() {
+        if !self.inventory_overflow
+            && let Some(items) = raw["items"].as_object()
+        {
             for slot in 0..6u8 {
-                let Some(value) = items.get(&format!("slot{slot}")) else { continue; };
-                let Some(name) = value.as_str().or_else(|| value["name"].as_str()) else { continue; };
+                let Some(value) = items.get(&format!("slot{slot}")) else {
+                    continue;
+                };
+                let Some(name) = value.as_str().or_else(|| value["name"].as_str()) else {
+                    continue;
+                };
                 let next = match dota_review::inventory::item_name(value) {
                     Some(id) => Some(id.to_owned()),
                     None if matches!(name, "empty" | "item_empty") => None,
                     None => continue,
                 };
                 let previous = &mut self.last_inventory[usize::from(slot)];
-                if previous.as_ref().is_some_and(|(t,_)| *t > stamp) { continue; }
-                if previous.as_ref().and_then(|(_,v)|v.as_ref()) != next.as_ref() {
-                    self.inventory.insert((stamp,slot), next.clone());
+                if previous.as_ref().is_some_and(|(t, _)| *t > stamp) {
+                    continue;
+                }
+                if previous.as_ref().and_then(|(_, v)| v.as_ref()) != next.as_ref() {
+                    self.inventory.insert((stamp, slot), next.clone());
                     if self.inventory.len() > 384 {
-                        self.inventory.clear(); self.inventory_overflow = true; break;
+                        self.inventory.clear();
+                        self.inventory_overflow = true;
+                        break;
                     }
                 }
-                *previous = Some((stamp,next));
+                *previous = Some((stamp, next));
             }
         }
     }
     pub(crate) fn finish_with_inventory(self) -> (Vec<Series>, Option<PreviewInventory>) {
         let inventory = self.first.and_then(|first| {
-            if self.inventory_overflow || self.inventory.is_empty() { return None; }
+            if self.inventory_overflow || self.inventory.is_empty() {
+                return None;
+            }
             let mut ids = Vec::<String>::new();
             let mut changes = Vec::new();
-            let mut slots = [None;6];
+            let mut slots = [None; 6];
             for ((time, slot), item) in &self.inventory {
-                let time = u32::try_from(*time-first).ok()?;
+                let time = u32::try_from(*time - first).ok()?;
                 let index = if let Some(id) = item {
                     let index = ids.iter().position(|v| v == id).unwrap_or(ids.len());
-                    if index >= 64 { return None; }
-                    if index == ids.len() { ids.push(id.clone()); }
+                    if index >= 64 {
+                        return None;
+                    }
+                    if index == ids.len() {
+                        ids.push(id.clone());
+                    }
                     Some(index as u8)
-                } else { None };
+                } else {
+                    None
+                };
                 if slots[usize::from(*slot)] != index {
                     slots[usize::from(*slot)] = index;
-                    changes.push((time,*slot,index));
+                    changes.push((time, *slot, index));
                 }
             }
-            (!changes.is_empty()).then_some(PreviewInventory {ids,changes})
+            (!changes.is_empty()).then_some(PreviewInventory { ids, changes })
         });
         let series = self.finish();
-        let inventory = if series.iter().any(|s| s.points.len() >= 2) {inventory} else {None};
+        let inventory = if series.iter().any(|s| s.points.len() >= 2) {
+            inventory
+        } else {
+            None
+        };
         (series, inventory)
     }
     pub(crate) fn finish(self) -> Vec<Series> {
         fn points(data: BTreeMap<i64, i32>, first: i64) -> Vec<(u32, i32)> {
-            let data: Vec<_> = data.into_iter().filter_map(|(t,v)| Some((u32::try_from(t-first).ok()?,v))).collect();
-            if data.len() <= 64 { return data; }
+            let data: Vec<_> = data
+                .into_iter()
+                .filter_map(|(t, v)| Some((u32::try_from(t - first).ok()?, v)))
+                .collect();
+            if data.len() <= 64 {
+                return data;
+            }
             (0..64).map(|i| data[i * (data.len() - 1) / 63]).collect()
         }
-        let Some(first) = self.first else { return Vec::new(); };
-        [("GPM", "gold/min", self.gpm), ("XPM", "xp/min", self.xpm), ("Kills", "kills", self.kills)]
-            .into_iter().filter(|(_,_,rate)| !rate.is_empty()).take(2)
-            .map(|(label,unit,rate)| Series { label: label.into(), unit: unit.into(), points: points(rate, first) }).collect()
+        let Some(first) = self.first else {
+            return Vec::new();
+        };
+        [
+            ("GPM", "gold/min", self.gpm),
+            ("XPM", "xp/min", self.xpm),
+            ("Kills", "kills", self.kills),
+        ]
+        .into_iter()
+        .filter(|(_, _, rate)| !rate.is_empty())
+        .take(2)
+        .map(|(label, unit, rate)| Series {
+            label: label.into(),
+            unit: unit.into(),
+            points: points(rate, first),
+        })
+        .collect()
     }
 }
 pub(crate) struct PreviewInventory {
     ids: Vec<String>,
-    changes: Vec<(u32,u8,Option<u8>)>,
+    changes: Vec<(u32, u8, Option<u8>)>,
 }
 impl PreviewInventory {
     fn with_art(self, roots: &[PathBuf]) -> Option<share::InventoryTimeline> {
-        let items: Vec<_> = self.ids.iter().map(|id| text(&dota_review::hero_title(id),32,64)).collect();
-        if items.iter().any(String::is_empty) || items.iter().collect::<std::collections::BTreeSet<_>>().len() != items.len() {return None;}
-        let mut inventory = share::InventoryTimeline {items,icons:BTreeMap::new(),changes:self.changes};
-        if serde_json::to_vec(&inventory).ok()?.len() > 8192 { return None; }
+        let items: Vec<_> = self
+            .ids
+            .iter()
+            .map(|id| text(&dota_review::hero_title(id), 32, 64))
+            .collect();
+        if items.iter().any(String::is_empty)
+            || items
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != items.len()
+        {
+            return None;
+        }
+        let mut inventory = share::InventoryTimeline {
+            items,
+            icons: BTreeMap::new(),
+            changes: self.changes,
+        };
+        if serde_json::to_vec(&inventory).ok()?.len() > 8192 {
+            return None;
+        }
         // Tiny game-art dictionary, never duplicate icon bytes per observation.
         // Remaining labels are still useful if art is missing or exceeds budget.
-        for (index,id) in self.ids.iter().enumerate() {
-            if let Some(art)=roots.iter().find_map(|r|cached_icon(r,"items",id))
-                && let Some(png)=indexed_icon(&art,20,16).filter(|p|p.len()<=1024)
+        for (index, id) in self.ids.iter().enumerate() {
+            if let Some(art) = roots.iter().find_map(|r| cached_icon(r, "items", id))
+                && let Some(png) = indexed_icon(&art, 20, 16).filter(|p| p.len() <= 1024)
             {
-                inventory.icons.insert(index as u8,png.iter().map(|b|format!("{b:02x}")).collect());
-                if serde_json::to_vec(&inventory).ok()?.len() > 8192 { inventory.icons.remove(&(index as u8)); }
+                inventory.icons.insert(
+                    index as u8,
+                    png.iter().map(|b| format!("{b:02x}")).collect(),
+                );
+                if serde_json::to_vec(&inventory).ok()?.len() > 8192 {
+                    inventory.icons.remove(&(index as u8));
+                }
             }
         }
         Some(inventory)
@@ -290,11 +367,19 @@ impl PreviewInventory {
 fn draft(report: &Report, path: PathBuf, icons: &[PathBuf]) -> Result<Draft> {
     let mut preview = PreviewSeries::default();
     for p in &report.packets {
-        if let Ok(raw) = p.state() { preview.observe(p.clock, &raw); }
+        if let Ok(raw) = p.state() {
+            preview.observe(p.clock, &raw);
+        }
     }
     draft_with_preview(report, path, icons, preview.finish(), None)
 }
-fn draft_with_preview(report: &Report, path: PathBuf, icons: &[PathBuf], series: Vec<Series>, source_bytes: Option<u64>) -> Result<Draft> {
+fn draft_with_preview(
+    report: &Report,
+    path: PathBuf,
+    icons: &[PathBuf],
+    series: Vec<Series>,
+    source_bytes: Option<u64>,
+) -> Result<Draft> {
     let latest = report
         .packets
         .iter()
@@ -339,7 +424,10 @@ fn draft_with_preview(report: &Report, path: PathBuf, icons: &[PathBuf], series:
     if let Some(bytes) = source_bytes {
         // Standard v1 stat, not an opaque extension or executable reference.
         // ShareCard.size_bytes is still the exact full downloadable archive.
-        stats.push(("Stored recording".into(), format!("{:.1} MB", bytes as f64 / 1_000_000.)));
+        stats.push((
+            "Stored recording".into(),
+            format!("{:.1} MB", bytes as f64 / 1_000_000.),
+        ));
     }
     let mut cells = Vec::new();
     if !hero_name.is_empty() {
@@ -409,145 +497,206 @@ fn draft_with_preview(report: &Report, path: PathBuf, icons: &[PathBuf], series:
     })
 }
 
-// Match-share preparation uses the same v1 gzip/JSON archive and integrity
-// checks as before. Fast compression is faster for repetitive frames;
-// if that crosses the existing 96 MiB limit, try the old best-level writer.
+// Legacy encoder retained solely to reproduce corrupt v1 output in regression tests.
 #[cfg(test)]
-fn encode_share(report: &Report) -> Result<Vec<u8>> {
-    encode_share_with_progress(report, None)
-}
+mod legacy {
+    use super::*;
+    #[cfg(test)]
+    pub(super) fn encode_share(report: &Report) -> Result<Vec<u8>> {
+        encode_share_with_progress(report, None)
+    }
 
-struct ProgressWriter<'a, W> {
-    inner: W,
-    done: u64,
-    expected: u64,
-    progress: Option<&'a AtomicU8>,
-}
-impl<W: Write> Write for ProgressWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.done = self.done.saturating_add(n as u64);
-        if let Some(p) = self.progress {
-            let step = (self.done.saturating_mul(28) / self.expected.max(1)).min(28) as u8;
-            p.fetch_max(65 + step, Ordering::Relaxed);
-        }
-        Ok(n)
+    pub(super) struct ProgressWriter<'a, W> {
+        pub(super) inner: W,
+        pub(super) done: u64,
+        pub(super) expected: u64,
+        pub(super) progress: Option<&'a AtomicU8>,
     }
-    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
-}
-// Independent raw deflate blocks end with Z_SYNC_FLUSH (byte aligned, nonfinal).
-// The concatenated blocks plus a single final block form ONE standard gzip
-// member; old GzDecoder readers still decode the complete archive.
-fn deflate_chunk(bytes: &[u8], level: flate2::Compression) -> std::io::Result<Vec<u8>> {
-    use flate2::{Compress, FlushCompress};
-    let mut c = Compress::new(level, false);
-    let mut out = Vec::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let start = c.total_in() as usize;
-        let before = c.total_out();
-        c.compress(&bytes[start..], &mut buffer, FlushCompress::Sync)
-            .map_err(std::io::Error::other)?;
-        let n = (c.total_out() - before) as usize;
-        out.extend_from_slice(&buffer[..n]);
-        // A non-full output buffer means the sync flush is complete.
-        if c.total_in() as usize == bytes.len() && n < buffer.len() { break; }
-        if n == 0 && c.total_in() as usize == start {
-            return Err(std::io::Error::other("Deflate made no progress"));
+    impl<W: Write> Write for ProgressWriter<'_, W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.done = self.done.saturating_add(n as u64);
+            if let Some(p) = self.progress {
+                let step = (self.done.saturating_mul(28) / self.expected.max(1)).min(28) as u8;
+                p.fetch_max(65 + step, Ordering::Relaxed);
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
         }
     }
-    Ok(out)
-}
-
-struct ParallelGzip {
-    level: flate2::Compression,
-    current: Vec<u8>,
-    chunks: Vec<Vec<u8>>,
-    workers: usize,
-    output: Vec<u8>,
-    crc: flate2::Crc,
-    too_large: bool,
-}
-impl ParallelGzip {
-    const CHUNK: usize = 2 * 1024 * 1024;
-    fn new(level: flate2::Compression, workers: usize) -> Self {
-        Self {
-            level, current: Vec::with_capacity(Self::CHUNK), chunks: Vec::new(),
-            workers: workers.clamp(1, 6), output: vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255],
-            crc: flate2::Crc::new(), too_large: false,
-        }
-    }
-    fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
-        if self.output.len().saturating_add(data.len()).saturating_add(10) > dk2b_report_wire::MAX_COMPRESSED {
-            self.too_large = true;
-            return Err(std::io::Error::other("Compressed recording exceeds size limit"));
-        }
-        self.output.extend_from_slice(data);
-        Ok(())
-    }
-    fn batch(&mut self) -> std::io::Result<()> {
-        let chunks = std::mem::take(&mut self.chunks);
-        let level = self.level;
-        let blocks = std::thread::scope(|scope| {
-            let jobs: Vec<_> = chunks.into_iter().map(|chunk| scope.spawn(move || deflate_chunk(&chunk, level))).collect();
-            jobs.into_iter().map(|job| job.join().map_err(|_| std::io::Error::other("Deflate worker stopped"))?)
-                .collect::<std::io::Result<Vec<_>>>()
-        })?;
-        for block in blocks { self.append(&block)?; }
-        Ok(())
-    }
-    fn finish(mut self) -> std::io::Result<Vec<u8>> {
-        if !self.current.is_empty() { self.chunks.push(std::mem::take(&mut self.current)); }
-        self.batch()?;
-        // Last empty fixed-Huffman deflate block (BFINAL=1). All preceding
-        // chunks were flushed to a byte boundary without an end-of-stream.
-        self.output.extend_from_slice(&[0x03, 0x00]);
-        self.output.extend_from_slice(&self.crc.sum().to_le_bytes());
-        self.output.extend_from_slice(&self.crc.amount().to_le_bytes());
-        Ok(self.output)
-    }
-}
-impl Write for ParallelGzip {
-    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
-        let total = bytes.len();
-        self.crc.update(bytes);
-        while !bytes.is_empty() {
-            let n = (Self::CHUNK - self.current.len()).min(bytes.len());
-            self.current.extend_from_slice(&bytes[..n]);
-            bytes = &bytes[n..];
-            if self.current.len() == Self::CHUNK {
-                self.chunks.push(std::mem::replace(&mut self.current, Vec::with_capacity(Self::CHUNK)));
-                if self.chunks.len() >= self.workers { self.batch()?; }
+    // Independent raw deflate blocks end with Z_SYNC_FLUSH (byte aligned, nonfinal).
+    // The concatenated blocks plus a single final block form ONE standard gzip
+    // member; old GzDecoder readers still decode the complete archive.
+    fn deflate_chunk(bytes: &[u8], level: flate2::Compression) -> std::io::Result<Vec<u8>> {
+        use flate2::{Compress, FlushCompress};
+        let mut c = Compress::new(level, false);
+        let mut out = Vec::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let start = c.total_in() as usize;
+            let before = c.total_out();
+            c.compress(&bytes[start..], &mut buffer, FlushCompress::Sync)
+                .map_err(std::io::Error::other)?;
+            let n = (c.total_out() - before) as usize;
+            out.extend_from_slice(&buffer[..n]);
+            // A non-full output buffer means the sync flush is complete.
+            if c.total_in() as usize == bytes.len() && n < buffer.len() {
+                break;
+            }
+            if n == 0 && c.total_in() as usize == start {
+                return Err(std::io::Error::other("Deflate made no progress"));
             }
         }
-        Ok(total)
+        Ok(out)
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-}
-fn encode_share_with_progress(report: &Report, progress: Option<&AtomicU8>) -> Result<Vec<u8>> {
-    report.validate().map_err(anyhow::Error::msg)?;
-    let expected = report.packets.iter().map(|p| p.raw.get().len() as u64 + 128).sum::<u64>();
-    // Keep fast compression when it fits; balanced compression before the
-    // expensive maximum-level fallback avoids a second costly best-level run.
-    for level in [flate2::Compression::fast(), flate2::Compression::default(), flate2::Compression::best()] {
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 6);
-        let encoder = ParallelGzip::new(level, workers);
-        let mut writer = ProgressWriter { inner: encoder, done: 0, expected, progress };
-        let encoded = serde_json::to_writer(&mut writer, report);
-        if writer.inner.too_large { continue; }
-        encoded?;
-        let bytes = match writer.inner.finish() {
-            Ok(bytes) => bytes,
-            Err(e) if e.to_string() == "Compressed recording exceeds size limit" => continue,
-            Err(e) => return Err(e.into()),
-        };
-        if bytes.len() <= dk2b_report_wire::MAX_COMPRESSED {
-            if let Some(p) = progress { p.fetch_max(94, Ordering::Relaxed); }
-            return Ok(bytes);
+
+    pub(super) struct ParallelGzip {
+        level: flate2::Compression,
+        current: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+        workers: usize,
+        output: Vec<u8>,
+        crc: flate2::Crc,
+        too_large: bool,
+    }
+    impl ParallelGzip {
+        pub(super) const CHUNK: usize = 2 * 1024 * 1024;
+        pub(super) fn new(level: flate2::Compression, workers: usize) -> Self {
+            Self {
+                level,
+                current: Vec::with_capacity(Self::CHUNK),
+                chunks: Vec::new(),
+                workers: workers.clamp(1, 6),
+                output: vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255],
+                crc: flate2::Crc::new(),
+                too_large: false,
+            }
+        }
+        fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+            if self
+                .output
+                .len()
+                .saturating_add(data.len())
+                .saturating_add(10)
+                > dk2b_report_wire::MAX_COMPRESSED
+            {
+                self.too_large = true;
+                return Err(std::io::Error::other(
+                    "Compressed recording exceeds size limit",
+                ));
+            }
+            self.output.extend_from_slice(data);
+            Ok(())
+        }
+        fn batch(&mut self) -> std::io::Result<()> {
+            let chunks = std::mem::take(&mut self.chunks);
+            let level = self.level;
+            let blocks = std::thread::scope(|scope| {
+                let jobs: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| scope.spawn(move || deflate_chunk(&chunk, level)))
+                    .collect();
+                jobs.into_iter()
+                    .map(|job| {
+                        job.join()
+                            .map_err(|_| std::io::Error::other("Deflate worker stopped"))?
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()
+            })?;
+            for block in blocks {
+                self.append(&block)?;
+            }
+            Ok(())
+        }
+        pub(super) fn finish(mut self) -> std::io::Result<Vec<u8>> {
+            if !self.current.is_empty() {
+                self.chunks.push(std::mem::take(&mut self.current));
+            }
+            self.batch()?;
+            // Last empty fixed-Huffman deflate block (BFINAL=1). All preceding
+            // chunks were flushed to a byte boundary without an end-of-stream.
+            self.output.extend_from_slice(&[0x03, 0x00]);
+            self.output.extend_from_slice(&self.crc.sum().to_le_bytes());
+            self.output
+                .extend_from_slice(&self.crc.amount().to_le_bytes());
+            Ok(self.output)
         }
     }
-    anyhow::bail!("Compressed recording exceeds size limit")
+    impl Write for ParallelGzip {
+        fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+            let total = bytes.len();
+            self.crc.update(bytes);
+            while !bytes.is_empty() {
+                let n = (Self::CHUNK - self.current.len()).min(bytes.len());
+                self.current.extend_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                if self.current.len() == Self::CHUNK {
+                    self.chunks.push(std::mem::replace(
+                        &mut self.current,
+                        Vec::with_capacity(Self::CHUNK),
+                    ));
+                    if self.chunks.len() >= self.workers {
+                        self.batch()?;
+                    }
+                }
+            }
+            Ok(total)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    pub(super) fn encode_share_with_progress(
+        report: &Report,
+        progress: Option<&AtomicU8>,
+    ) -> Result<Vec<u8>> {
+        report.validate().map_err(anyhow::Error::msg)?;
+        let expected = report
+            .packets
+            .iter()
+            .map(|p| p.raw.get().len() as u64 + 128)
+            .sum::<u64>();
+        // Keep fast compression when it fits; balanced compression before the
+        // expensive maximum-level fallback avoids a second costly best-level run.
+        for level in [
+            flate2::Compression::fast(),
+            flate2::Compression::default(),
+            flate2::Compression::best(),
+        ] {
+            let workers = std::thread::available_parallelism()
+                .map_or(2, |n| n.get())
+                .clamp(1, 6);
+            let encoder = ParallelGzip::new(level, workers);
+            let mut writer = ProgressWriter {
+                inner: encoder,
+                done: 0,
+                expected,
+                progress,
+            };
+            let encoded = serde_json::to_writer(&mut writer, report);
+            if writer.inner.too_large {
+                continue;
+            }
+            encoded?;
+            let bytes = match writer.inner.finish() {
+                Ok(bytes) => bytes,
+                Err(e) if e.to_string() == "Compressed recording exceeds size limit" => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if bytes.len() <= dk2b_report_wire::MAX_COMPRESSED {
+                if let Some(p) = progress {
+                    p.fetch_max(94, Ordering::Relaxed);
+                }
+                return Ok(bytes);
+            }
+        }
+        anyhow::bail!("Compressed recording exceeds size limit")
+    }
 }
+#[cfg(test)]
+use legacy::*;
 #[derive(Clone, Debug, PartialEq)]
 struct ShareKey {
     db: PathBuf,
@@ -563,12 +712,17 @@ struct ShareKey {
 impl ShareKey {
     fn new(db: PathBuf, detail: &crate::model::MatchDetail) -> Self {
         Self {
-            db, id: detail.summary.id, first_seen: detail.summary.first_seen,
-            last_seen: detail.summary.last_seen, packets: detail.summary.packets,
-            result: detail.summary.result.clone(), replay: detail.summary.offline_replay,
+            db,
+            id: detail.summary.id,
+            first_seen: detail.summary.first_seen,
+            last_seen: detail.summary.last_seen,
+            packets: detail.summary.packets,
+            result: detail.summary.result.clone(),
+            replay: detail.summary.offline_replay,
             source_bytes: detail.snapshot_bytes,
             cursor: crate::model::ReviewCursor {
-                packet_id: detail.packet_id, requested_clock: detail.requested_clock,
+                packet_id: detail.packet_id,
+                requested_clock: detail.requested_clock,
             },
         }
     }
@@ -584,16 +738,23 @@ struct PreparedShare {
 }
 impl PreparedShare {
     fn usable(&self, key: &ShareKey) -> bool {
-        &self.key == key && self.draft.path.symlink_metadata().is_ok_and(|meta|
-            meta.is_file() && !meta.file_type().is_symlink()
-                && meta.len() == self.bytes && meta.modified().ok() == Some(self.modified))
+        &self.key == key
+            && self.draft.path.symlink_metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.len() == self.bytes
+                    && meta.modified().ok() == Some(self.modified)
+            })
     }
     fn offer(&self) -> Result<()> {
         // The host consumes the offer marker, not the immutable export.
         // Every click still opens a fresh recipient picker; no automatic send.
         share::CardView {
-            lead: Some("Hero"), slots: Some(6), ..Default::default()
-        }.offer_with_inventory(self.draft.clone(), self.inventory.clone())?;
+            lead: Some("Hero"),
+            slots: Some(6),
+            ..Default::default()
+        }
+        .offer_with_inventory(self.draft.clone(), self.inventory.clone())?;
         Ok(())
     }
 }
@@ -602,12 +763,17 @@ fn export(key: ShareKey, stage: &AtomicU8) -> Result<PreparedShare> {
     let db = &key.db;
     let match_id = key.id;
     let cursor = key.cursor;
-    stage.store(1,Ordering::Relaxed);
-    let (report, series, inventory, source_bytes) = crate::report_export::export_for_share_with_preview(db, match_id, cursor, Some((stage, key.packets.max(1) as usize)))?;
+    stage.store(1, Ordering::Relaxed);
+    let (report, series, inventory, source_bytes, frames, index) =
+        crate::report_export::export_for_share_with_preview(
+            db,
+            match_id,
+            cursor,
+            Some((stage, key.packets.max(1) as usize)),
+        )?;
     bounded(&report)?;
-    stage.fetch_max(65,Ordering::Relaxed);
-    let bytes = encode_share_with_progress(&report, Some(stage))?;
-    stage.fetch_max(94,Ordering::Relaxed);
+    stage.fetch_max(65, Ordering::Relaxed);
+
     let path = share::new_export("dotamatch")?;
     let icons = db
         .parent()
@@ -620,8 +786,11 @@ fn export(key: ShareKey, stage: &AtomicU8) -> Result<PreparedShare> {
         roots.push(root);
     }
     let draft = draft_with_preview(&report, path.clone(), &roots, series, Some(source_bytes))?;
-    let inventory = inventory.and_then(|timeline|timeline.with_art(&roots));
-    stage.fetch_max(98,Ordering::Relaxed);
+    let index = index.or_else(|| Some(dota_review::report::index(&report)));
+    let bytes = blocks::encode(report, frames, index)?;
+    stage.fetch_max(94, Ordering::Relaxed);
+    let inventory = inventory.and_then(|timeline| timeline.with_art(&roots));
+    stage.fetch_max(98, Ordering::Relaxed);
     let mut created = false;
     let written = (|| -> Result<PreparedShare> {
         let mut file = std::fs::OpenOptions::new()
@@ -634,8 +803,11 @@ fn export(key: ShareKey, stage: &AtomicU8) -> Result<PreparedShare> {
         let modified = file.metadata()?.modified()?;
         drop(file);
         let prepared = PreparedShare {
-            key: key.clone(), draft, inventory,
-            bytes: bytes.len() as u64, modified,
+            key: key.clone(),
+            draft,
+            inventory,
+            bytes: bytes.len() as u64,
+            modified,
         };
         prepared.offer()?;
         Ok(prepared)
@@ -644,7 +816,7 @@ fn export(key: ShareKey, stage: &AtomicU8) -> Result<PreparedShare> {
         let _ = std::fs::remove_file(&path);
     }
     if written.is_ok() {
-        let _ = crate::store::report_size::record(db,match_id,bytes.len());
+        let _ = crate::store::report_size::record(db, match_id, bytes.len());
     }
     written
 }
@@ -669,7 +841,9 @@ impl ExportState {
                 Some(result.map(|prepared| {
                     self.recent.retain(|entry| entry.key != prepared.key);
                     self.recent.push(prepared);
-                    if self.recent.len() > 8 { self.recent.remove(0); }
+                    if self.recent.len() > 8 {
+                        self.recent.remove(0);
+                    }
                 }))
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -689,11 +863,17 @@ impl ExportState {
             return;
         }
         let key = ShareKey::new(db, detail);
-        let cached = self.recent.iter().rev().find(|entry| entry.usable(&key)).cloned();
+        let cached = self
+            .recent
+            .iter()
+            .rev()
+            .find(|entry| entry.usable(&key))
+            .cloned();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        self.stage.store(if cached.is_some() {98} else {1}, Ordering::Relaxed);
+        self.stage
+            .store(if cached.is_some() { 98 } else { 1 }, Ordering::Relaxed);
         let stage = self.stage.clone();
         std::thread::spawn(move || {
             // If the cached export disappeared since validation, regenerate it.
@@ -705,7 +885,9 @@ impl ExportState {
             } else {
                 export(key, &stage)
             };
-            if result.is_ok() { stage.store(100, Ordering::Relaxed); }
+            if result.is_ok() {
+                stage.store(100, Ordering::Relaxed);
+            }
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -737,7 +919,7 @@ fn bounded(report: &Report) -> Result<()> {
     );
     Ok(())
 }
-fn read_inbox(path: &Path, inbox: &Path) -> Result<Report> {
+fn read_inbox(path: &Path, inbox: &Path) -> Result<(Report, Option<blocks::Blocks>)> {
     ensure!(
         path.is_absolute() && inbox.is_absolute(),
         "Expected a local Buddy inbox path"
@@ -765,7 +947,7 @@ fn read_inbox(path: &Path, inbox: &Path) -> Result<Report> {
     std::fs::File::open(canonical)?
         .take(dk2b_report_wire::MAX_COMPRESSED as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let mut report = dk2b_report_wire::decode(&bytes)?;
+    let (mut report, blocks) = blocks::decode(&bytes)?;
     bounded(&report)?;
     // No imported plans/chat/notes are interpreted or rendered, even if a
     // compatible older portable report happens to contain them.
@@ -775,7 +957,7 @@ fn read_inbox(path: &Path, inbox: &Path) -> Result<Report> {
         t.remove("offline_chat");
         t.remove("notes");
     }
-    Ok(report)
+    Ok((report, blocks))
 }
 
 #[derive(Default)]
@@ -842,6 +1024,8 @@ impl dota_review::icons::Icons for ReadOnlyIcons {
 /// Read-only native reviewer of the same portable report index used by reports-web.
 /// It does not open the local match database, start the recorder, or call network APIs.
 pub struct Viewer {
+    block_error: bool,
+    blocks: Option<blocks::Blocks>,
     report: Report,
     index: dota_review::report::ReviewIndex,
     timeline: ArchiveTimeline,
@@ -861,7 +1045,7 @@ impl Viewer {
             .context("Shared match must be opened by Buddy")?;
         Self::new(read_inbox(path, &root)?)
     }
-    fn new(report: Report) -> Result<Self> {
+    fn new((report, mut blocks): (Report, Option<blocks::Blocks>)) -> Result<Self> {
         let mut times: Vec<_> = report
             .packets
             .iter()
@@ -915,8 +1099,14 @@ impl Viewer {
         {
             stats.attach_movement_tracks(&tracks);
         }
-        let index = dota_review::report::index(&report);
+        let index = if let Some(b) = blocks.as_mut() {
+            b.index.take().context("Missing review index")?
+        } else {
+            dota_review::report::index(&report)
+        };
         let mut viewer = Self {
+            block_error: false,
+            blocks,
             report,
             index,
             timeline,
@@ -938,7 +1128,16 @@ impl Viewer {
             .packet(cursor.packet_id)
             .context("Unknown match packet")?;
         let clock = cursor.requested_clock.or(packet.clock);
-        self.raw = packet.state()?;
+        self.raw = if let Some(blocks) = &mut self.blocks {
+            let pos = self
+                .report
+                .packets
+                .binary_search_by_key(&cursor.packet_id, |p| p.id)
+                .map_err(|_| anyhow::anyhow!("Missing packet"))?;
+            blocks.state(pos, packet.clock, &self.report.summary.hero)?
+        } else {
+            packet.state()?
+        };
         self.cursor = cursor;
         self.current_peers.clear();
         if let Some(time) = clock {
@@ -968,10 +1167,12 @@ impl Viewer {
             .times
             .partition_point(|p| p.0 <= clock)
             .saturating_sub(1);
-        let _ = self.set_cursor(dk2b_report_types::Cursor {
-            packet_id: self.times[pos].1,
-            requested_clock: Some(clock),
-        });
+        self.block_error = self
+            .set_cursor(dk2b_report_types::Cursor {
+                packet_id: self.times[pos].1,
+                requested_clock: Some(clock),
+            })
+            .is_err();
     }
     fn step(&mut self, delta: isize) {
         if let Ok(i) = self
@@ -982,10 +1183,12 @@ impl Viewer {
             let p = &self.report.packets[i
                 .saturating_add_signed(delta)
                 .min(self.report.packets.len() - 1)];
-            let _ = self.set_cursor(dk2b_report_types::Cursor {
-                packet_id: p.id,
-                requested_clock: p.clock,
-            });
+            self.block_error = self
+                .set_cursor(dk2b_report_types::Cursor {
+                    packet_id: p.id,
+                    requested_clock: p.clock,
+                })
+                .is_err();
         }
     }
     pub fn draw(&mut self, ctx: &egui::Context) {
@@ -996,6 +1199,9 @@ impl Viewer {
                     hero_title(&self.report.summary.hero)
                 ));
                 ui.weak("Read only");
+                if self.block_error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, "Damaged recording block");
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{} observations", self.report.packets.len()));
@@ -1062,11 +1268,38 @@ impl Viewer {
                         let tab =
                             dota_review::offline_stats::tabs_with_chat(ui, &self.report.id, false);
                         if tab != dota_review::offline_stats::Tab::Overview {
-                            let clock = self.cursor.requested_clock.or_else(|| self.report.packet(self.cursor.packet_id).and_then(|p| p.clock));
-                            let background = if matches!(tab, dota_review::offline_stats::Tab::Vision | dota_review::offline_stats::Tab::Movement | dota_review::offline_stats::Tab::Teamfights) {
-                                crate::ui::review_map::background(ui, &self.raw, Some(self.report.summary.first_seen))
-                            } else { None };
-                            return ui.push_id(("shared-match-analysis", &self.report.id), |ui| dota_review::dashboard::analysis(ui,tab,Some(stats),None,background.as_ref(),clock,&mut self.icons)).inner;
+                            let clock = self.cursor.requested_clock.or_else(|| {
+                                self.report
+                                    .packet(self.cursor.packet_id)
+                                    .and_then(|p| p.clock)
+                            });
+                            let background = if matches!(
+                                tab,
+                                dota_review::offline_stats::Tab::Vision
+                                    | dota_review::offline_stats::Tab::Movement
+                                    | dota_review::offline_stats::Tab::Teamfights
+                            ) {
+                                crate::ui::review_map::background(
+                                    ui,
+                                    &self.raw,
+                                    Some(self.report.summary.first_seen),
+                                )
+                            } else {
+                                None
+                            };
+                            return ui
+                                .push_id(("shared-match-analysis", &self.report.id), |ui| {
+                                    dota_review::dashboard::analysis(
+                                        ui,
+                                        tab,
+                                        Some(stats),
+                                        None,
+                                        background.as_ref(),
+                                        clock,
+                                        &mut self.icons,
+                                    )
+                                })
+                                .inner;
                         }
                     }
                     let clock = self.cursor.requested_clock.or_else(|| {
@@ -1150,6 +1383,122 @@ pub fn launch_native(viewer: Viewer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires isolated match DB and staging directory"]
+    fn real_share_round_trip() -> Result<()> {
+        use std::time::Instant;
+        let path = PathBuf::from(std::env::var_os("BUDDY_SAMPLE").unwrap());
+        let id = std::env::var("BUDDY_MATCH")?.parse::<i64>()?;
+        let store = crate::store::Store::read_only(&path)?;
+        let detail = store.detail(id)?;
+        let ctx = egui::Context::default();
+        let mut state = ExportState::default();
+        for _ in 0..2 {
+            let t = Instant::now();
+            state.begin(&ctx, path.clone(), &detail);
+            loop {
+                if let Some(done) = state.poll() {
+                    done?;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let p = &state.recent[0];
+            eprintln!(
+                "share id={id} {:?} {} bytes {:?}",
+                t.elapsed(),
+                p.bytes,
+                p.key.replay
+            );
+            let t = Instant::now();
+            let decoded = read_inbox(&p.draft.path, p.draft.path.parent().unwrap())?;
+            eprintln!(
+                "decode {:?} blocks {:?}",
+                t.elapsed(),
+                decoded.1.as_ref().map(|b| b.sizes())
+            );
+            let t = Instant::now();
+            let mut viewer = Viewer::new(decoded)?;
+            eprintln!("open {:?}", t.elapsed());
+            let t = Instant::now();
+            let output = ctx.run(Default::default(), |ctx| viewer.draw(ctx));
+            assert!(!output.shapes.is_empty());
+            eprintln!("draw {:?}", t.elapsed());
+            let t = Instant::now();
+            for i in 1..=50 {
+                viewer.seek_millis(i * 38000);
+            }
+            eprintln!(
+                "50 seeks {:?} overlay {}",
+                t.elapsed(),
+                viewer.raw["dk2b_offline_replay"] == true
+            );
+        }
+        if std::env::var_os("BUDDY_COMPARE").is_some() {
+            let t = Instant::now();
+            let (mut report, _, _, _, frames, index) =
+                crate::report_export::export_for_share_with_preview(
+                    &path,
+                    id,
+                    state.recent[0].key.cursor,
+                    None,
+                )?;
+            eprintln!("GSI and frames {:?}", t.elapsed());
+            let t = Instant::now();
+            let replay = crate::store::offline_replay::ExportReplay::load(store.connection(), id)?;
+            eprintln!("offline load {:?} frames {}", t.elapsed(), frames.len());
+            let t = Instant::now();
+            if let Some(replay) = replay {
+                for p in &mut report.packets {
+                    let mut raw = p.state()?;
+                    replay.enrich(&mut raw, p.clock, &report.summary.hero);
+                    crate::report_export::scrub_share_value(&mut raw);
+                    p.raw = serde_json::value::to_raw_value(&raw)?;
+                }
+            }
+            eprintln!("sequential enrichment incl reparse {:?}", t.elapsed());
+            let t = Instant::now();
+            let gzip = encode_share(&report)?;
+            eprintln!("gzip {} {:?}", gzip.len(), t.elapsed());
+            let t = Instant::now();
+            let old = match dk2b_report_wire::decode(&gzip) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("invalid legacy gzip after {:?}: {e:#}", t.elapsed());
+                    let mut writer =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(4));
+                    serde_json::to_writer(&mut writer, &report)?;
+                    let bytes = writer.finish()?;
+                    eprintln!("serial gzip {}", bytes.len());
+                    let t = Instant::now();
+                    let decoded = dk2b_report_wire::decode(&bytes)?;
+                    eprintln!("serial decode {:?}", t.elapsed());
+                    decoded
+                }
+            };
+            eprintln!("legacy decode including fallback {:?}", t.elapsed());
+            let t = Instant::now();
+            let _view = Viewer::new((old, None))?;
+            eprintln!("legacy open {:?}", t.elapsed());
+            let t = Instant::now();
+            let z = blocks::encode(report, vec![], index)?;
+            eprintln!("merged BRB1 {} {:?}", z.len(), t.elapsed());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_round_trip_and_truncation() -> Result<()> {
+        let r = sample();
+        let index = dota_review::report::index(&r);
+        let bytes = blocks::encode(r, vec![], Some(index))?;
+        assert!(blocks::decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut view = Viewer::new(blocks::decode(&bytes)?)?;
+        assert_eq!(view.raw["player"]["gold"], 100);
+        view.step(1);
+        assert_eq!(view.raw["player"]["gold"], 101);
+        Ok(())
+    }
     fn sample() -> Report {
         serde_json::from_value(serde_json::json!({"version":1,"game_id":"dota2","id":"00000000-0000-0000-0000-000000000001","agent_version":"test","nickname":"","comment":"","created_ms":0,"summary":{"dota_match_id":"42","hero":"npc_dota_hero_sniper","mode":"All Pick","result":"Win","first_seen":0,"last_seen":1000},"cursor":{"packet_id":1,"requested_clock":30.},"packets":[{"id":1,"session_id":1,"received_ms":0,"clock":30.,"raw":{"hero":{"name":"npc_dota_hero_sniper","alive":true},"player":{"gold":100,"kills":5,"deaths":1,"assists":2,"gpm":400},"items":{"slot0":{"name":"item_boots"}}}},{"id":2,"session_id":1,"received_ms":1000,"clock":31.,"raw":{"hero":{"name":"npc_dota_hero_sniper","alive":true},"player":{"gold":101,"kills":6,"deaths":1,"assists":3,"gpm":405},"items":{"slot0":{"name":"item_boots"},"slot1":{"name":"item_blink"}}}}],"plans":[],"teammates":[],"chat":null,"timeline":{"heroes":["axe",null,null,null,null,"lina",null,null,null,null],"notes":[],"events":[],"tavern":[]}})).unwrap()
     }
@@ -1157,25 +1506,46 @@ mod tests {
     fn parallel_gzip_is_single_member_across_many_chunks_and_validates_crc() {
         let size = ParallelGzip::CHUNK * 4 + 123;
         let mut state = 0x10203040u32;
-        let data: Vec<u8> = (0..size).map(|i| {
-            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
-            if i % 4 == 0 { state as u8 } else { (i % 251) as u8 }
-        }).collect();
+        let data: Vec<u8> = (0..size)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                if i % 4 == 0 {
+                    state as u8
+                } else {
+                    (i % 251) as u8
+                }
+            })
+            .collect();
         let mut gzip = ParallelGzip::new(flate2::Compression::fast(), 4);
-        for chunk in data.chunks(8191) { gzip.write_all(chunk).unwrap(); }
+        for chunk in data.chunks(8191) {
+            gzip.write_all(chunk).unwrap();
+        }
         let bytes = gzip.finish().unwrap();
         let mut decoded = Vec::new();
-        flate2::bufread::GzDecoder::new(bytes.as_slice()).read_to_end(&mut decoded).unwrap();
+        flate2::bufread::GzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
         assert_eq!(decoded, data);
         let mut corrupt = bytes.clone();
         let n = corrupt.len();
-        corrupt[n-8] ^= 0x01;
-        assert!(flate2::bufread::GzDecoder::new(corrupt.as_slice()).read_to_end(&mut Vec::new()).is_err());
+        corrupt[n - 8] ^= 0x01;
+        assert!(
+            flate2::bufread::GzDecoder::new(corrupt.as_slice())
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
     }
     #[test]
     fn compression_progress_tracks_written_bytes_and_keeps_wire_compatible() {
         let progress = AtomicU8::new(65);
-        let mut writer = ProgressWriter {inner: Vec::new(), done: 0, expected: 100, progress: Some(&progress)};
+        let mut writer = ProgressWriter {
+            inner: Vec::new(),
+            done: 0,
+            expected: 100,
+            progress: Some(&progress),
+        };
         writer.write_all(&[0; 25]).unwrap();
         assert_eq!(progress.load(Ordering::Relaxed), 72);
         writer.write_all(&[0; 25]).unwrap();
@@ -1185,8 +1555,10 @@ mod tests {
         let report = sample();
         let compressed = encode_share_with_progress(&report, Some(&progress)).unwrap();
         assert_eq!(progress.load(Ordering::Relaxed), 94);
-        assert_eq!(serde_json::to_value(report).unwrap(),
-            serde_json::to_value(dk2b_report_wire::decode(&compressed).unwrap()).unwrap());
+        assert_eq!(
+            serde_json::to_value(report).unwrap(),
+            serde_json::to_value(dk2b_report_wire::decode(&compressed).unwrap()).unwrap()
+        );
     }
     #[test]
     fn prepared_export_reused_only_for_same_recording_and_cursor() {
@@ -1195,14 +1567,24 @@ mod tests {
         let bytes = encode_share(&sample()).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let key = ShareKey {
-            db: tmp.path().join("matches.sqlite3"), id: 1, first_seen: 0,
-            last_seen: 1000, packets: 2, result: "Win".into(),
-            replay: crate::model::OfflineReplayStatus::Ready, source_bytes: Some(2000),
-            cursor: crate::model::ReviewCursor {packet_id: 1, requested_clock: Some(30.)},
+            db: tmp.path().join("matches.sqlite3"),
+            id: 1,
+            first_seen: 0,
+            last_seen: 1000,
+            packets: 2,
+            result: "Win".into(),
+            replay: crate::model::OfflineReplayStatus::Ready,
+            source_bytes: Some(2000),
+            cursor: crate::model::ReviewCursor {
+                packet_id: 1,
+                requested_clock: Some(30.),
+            },
         };
         let prepared = PreparedShare {
-            key: key.clone(), draft: draft(&sample(), path.clone(), &[]).unwrap(),
-            inventory: None, bytes: bytes.len() as u64,
+            key: key.clone(),
+            draft: draft(&sample(), path.clone(), &[]).unwrap(),
+            inventory: None,
+            bytes: bytes.len() as u64,
             modified: path.metadata().unwrap().modified().unwrap(),
         };
         assert!(prepared.usable(&key));
@@ -1222,22 +1604,37 @@ mod tests {
     }
     #[test]
     fn inventory_preview_only_emits_observed_delta_events() {
-        let mut preview=PreviewSeries::default();
-        for (t,items) in [(0.,serde_json::json!({"slot0":{"name":"item_boots"}})),(30.,serde_json::json!({"slot0":{"name":"item_boots"}})),(31.,serde_json::json!({"slot1":{"name":"item_blink"}})),(60.,serde_json::json!({"slot0":{"name":"empty"}})),(61.,serde_json::json!({}))] {
-            preview.observe(Some(t),&serde_json::json!({"player":{"gpm":350,"xpm":500},"items":items}));
+        let mut preview = PreviewSeries::default();
+        for (t, items) in [
+            (0., serde_json::json!({"slot0":{"name":"item_boots"}})),
+            (30., serde_json::json!({"slot0":{"name":"item_boots"}})),
+            (31., serde_json::json!({"slot1":{"name":"item_blink"}})),
+            (60., serde_json::json!({"slot0":{"name":"empty"}})),
+            (61., serde_json::json!({})),
+        ] {
+            preview.observe(
+                Some(t),
+                &serde_json::json!({"player":{"gpm":350,"xpm":500},"items":items}),
+            );
         }
-        let (series,inventory)=preview.finish_with_inventory();
-        assert_eq!(series.len(),2);
-        let inventory=inventory.unwrap().with_art(&[]).unwrap();
-        assert_eq!(inventory.items.len(),2);
-        assert_eq!(inventory.changes,vec![(0,0,Some(0)),(31_000,1,Some(1)),(60_000,0,None)]);
-        assert!(serde_json::to_vec(&inventory).unwrap().len()<8192);
+        let (series, inventory) = preview.finish_with_inventory();
+        assert_eq!(series.len(), 2);
+        let inventory = inventory.unwrap().with_art(&[]).unwrap();
+        assert_eq!(inventory.items.len(), 2);
+        assert_eq!(
+            inventory.changes,
+            vec![(0, 0, Some(0)), (31_000, 1, Some(1)), (60_000, 0, None)]
+        );
+        assert!(serde_json::to_vec(&inventory).unwrap().len() < 8192);
     }
     #[test]
     fn compact_preview_stored_size_and_gzip_keep_existing_v1_decoder() {
         let mut preview = PreviewSeries::default();
         for i in 0..300 {
-            preview.observe(Some(i as f64), &serde_json::json!({"player":{"gpm":350+i,"xpm":500+i}}));
+            preview.observe(
+                Some(i as f64),
+                &serde_json::json!({"player":{"gpm":350+i,"xpm":500+i}}),
+            );
         }
         let series = preview.finish();
         assert_eq!(series.len(), 2);
@@ -1247,10 +1644,16 @@ mod tests {
         let report = sample();
         let bytes = encode_share(&report).unwrap();
         let decoded = dk2b_report_wire::decode(&bytes).unwrap();
-        assert_eq!(serde_json::to_value(&report).unwrap(), serde_json::to_value(decoded).unwrap());
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            serde_json::to_value(decoded).unwrap()
+        );
         let path = PathBuf::from("match.dotamatch");
         let card = draft_with_preview(&report, path, &[], series, Some(12_300_000)).unwrap();
-        assert!(card.stats.contains(&("Stored recording".into(), "12.3 MB".into())));
+        assert!(
+            card.stats
+                .contains(&("Stored recording".into(), "12.3 MB".into()))
+        );
         assert!(serde_json::to_vec(&card).unwrap().len() < 16 * 1024);
         assert!(card.cells.len() <= 7 && card.series.len() <= 2);
     }
@@ -1270,14 +1673,34 @@ mod tests {
                 serde_json::json!({"hero":format!("npc_dota_hero_{p}"),"position":[(i*7919+p*19)%12000,(i*1193+p*47)%12000],"health":1500+i%51,"mana":650+i%43,"items":items,"abilities":abilities})
             }).collect();
             let raw = serde_json::json!({"hero":{"name":"npc_dota_hero_sniper"},"player":{"gpm":350+i%300,"xpm":550+i%150},"allplayers":heroes});
-            report.packets.push(dk2b_report_types::Packet { id:i, session_id:1,received_ms:i*250,clock:Some(i as f64/4.),raw:serde_json::value::RawValue::from_string(raw.to_string()).unwrap() });
+            report.packets.push(dk2b_report_types::Packet {
+                id: i,
+                session_id: 1,
+                received_ms: i * 250,
+                clock: Some(i as f64 / 4.),
+                raw: serde_json::value::RawValue::from_string(raw.to_string()).unwrap(),
+            });
         }
-        report.summary.last_seen=1_000_000;
-        let start=Instant::now();let best=dk2b_report_wire::encode(&report).unwrap();let best_time=start.elapsed();
-        let start=Instant::now();let fast=encode_share(&report).unwrap();let fast_time=start.elapsed();
-        let expected=serde_json::to_vec(&report).unwrap();
-        assert_eq!(serde_json::to_vec(&dk2b_report_wire::decode(&fast).unwrap()).unwrap(),expected);
-        println!("synthetic expanded {} bytes, level9 {} bytes {:?}, balanced {} bytes {:?}",expected.len(),best.len(),best_time,fast.len(),fast_time);
+        report.summary.last_seen = 1_000_000;
+        let start = Instant::now();
+        let best = dk2b_report_wire::encode(&report).unwrap();
+        let best_time = start.elapsed();
+        let start = Instant::now();
+        let fast = encode_share(&report).unwrap();
+        let fast_time = start.elapsed();
+        let expected = serde_json::to_vec(&report).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&dk2b_report_wire::decode(&fast).unwrap()).unwrap(),
+            expected
+        );
+        println!(
+            "synthetic expanded {} bytes, level9 {} bytes {:?}, balanced {} bytes {:?}",
+            expected.len(),
+            best.len(),
+            best_time,
+            fast.len(),
+            fast_time
+        );
     }
 
     #[test]
