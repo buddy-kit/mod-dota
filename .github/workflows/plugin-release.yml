@@ -11,8 +11,8 @@ jobs:
     name: Release
     uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-2
     with:
-      # Exact Buddy SDK commit with optional inventory timelines; older hosts retain static cards.
-      buddy_ref: 941deed8ec1c69ca8e68a65a8c60789130ae4359
+      # Buddy 0.4.2-rc1 SDK with Share v2 support in the paired host.
+      buddy_ref: f3db782191cd93c6249b99ef6174af030adba92d
       plugin_id: dota2
       plugin_dir: mod-dota
       metadata_path: plugin.json

@@ -133,6 +133,8 @@ fn routes_use_only_unique_approved_host_game_endpoints() {
     let f = |name: &str, game: &str, id: &str| Friend {
         name: name.into(),
         game_peers: BTreeMap::from([(game.into(), id.into())]),
+        avatar_digest: None,
+        avatar_version: None,
     };
     let peers = routes(
         BTreeMap::from([
