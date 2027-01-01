@@ -62,6 +62,8 @@ def main():
         exe.chmod(0o755)
     if is_windows:
         shutil.copy2(artifacts / "dk2b_vulkan_layer.dll", exe.parent)
+        # Separate marker ensures Windows hosts never enable old UI-only packages.
+        (stage / "buddy-background-v1").write_text("dota-vulkan-windows-v1\n", encoding="utf-8")
     elif is_linux:
         shutil.copy2(artifacts / "libdk2b_vulkan_layer.so", exe.parent)
         # Host may preserve this child across game UI switches.

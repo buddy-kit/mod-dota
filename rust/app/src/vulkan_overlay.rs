@@ -26,7 +26,7 @@ impl Mode {
             Self::Vulkan => "Vulkan integration",
         }
     }
-    pub fn picker(&mut self, ui: &mut egui::Ui, width: f32) {
+    pub fn picker(&mut self, ui: &mut egui::Ui, width: f32, allow_window: bool) {
         let l = crate::i18n::lang(ui);
         egui::ComboBox::from_id_salt("overlay_renderer")
             .width(width)
@@ -34,7 +34,7 @@ impl Mode {
             .selected_text(l.text(self.label()))
             .show_ui(ui, |ui| {
                 for mode in [Self::Window, Self::Vulkan] {
-                    ui.add_enabled_ui(mode == Self::Window || Self::supported(), |ui| {
+                    ui.add_enabled_ui(if mode == Self::Window { allow_window } else { Self::supported() }, |ui| {
                         ui.selectable_value(self, mode, l.text(mode.label()));
                     });
                 }
@@ -50,7 +50,7 @@ fn exclusive_owner(path: &std::path::Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn desktop_owner() -> Result<std::fs::File> {
     let endpoint = wire::endpoint_path().context("Cannot find Vulkan bridge directory")?;
     let dir = endpoint.parent().context("Cannot find Vulkan bridge directory")?;

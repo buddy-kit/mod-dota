@@ -156,7 +156,7 @@ fn run() -> Result<()> {
         runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         return result;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     let _desktop_owner = vulkan_overlay::desktop_owner()?;
     client::ensure_daemon(&dir, &cfg)?;
     let (command_tx, command_rx) = std::sync::mpsc::channel();
@@ -170,8 +170,8 @@ fn run() -> Result<()> {
 
 // Only a host that preserves the child's lifecycle may opt in. Older Buddy
 // releases and all previews continue to use their existing UI-only mode.
-fn embedded_live_allowed(linux: bool, advertised: bool, offline: bool, preview: bool) -> bool {
-    linux && advertised && !offline && !preview
+fn embedded_live_allowed(supported: bool, advertised: bool, offline: bool, preview: bool) -> bool {
+    supported && advertised && !offline && !preview
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn shared_viewer(args: &[String]) -> Result<shared_match::Viewer> {
 
 /// Experimental process-isolated egui UI. The Buddy platform owns the
 /// desktop surface; native overlays and secondary viewports remain disabled.
-/// Linux permits an independent Vulkan bridge in the online child.
+/// Windows and Linux permit an independent Vulkan bridge in the online child.
 fn embedded_plugin_ui(args: &[String]) -> Result<()> {
     let ctx = eframe::egui::Context::default();
     ctx.set_fonts(plugin::font_definitions());
@@ -212,9 +212,9 @@ fn embedded_plugin_ui(args: &[String]) -> Result<()> {
     let offline = args.iter().any(|s| s == "--offline");
     let preview = std::env::var("DOKA_UI_PREVIEW").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
     let advertised = std::env::var("BUDDY_DOTA_BACKGROUND_V1").is_ok_and(|v| v == "1");
-    let live = embedded_live_allowed(cfg!(target_os = "linux"), advertised, offline, preview);
+    let live = embedded_live_allowed(cfg!(any(windows, target_os = "linux")), advertised, offline, preview);
     ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("buddy-embedded-live"), live));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     let _desktop_owner = if live {
         match vulkan_overlay::desktop_owner() {
             Ok(owner) => Some(owner),
